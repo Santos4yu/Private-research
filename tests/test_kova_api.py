@@ -1,0 +1,97 @@
+"""kova_data.py (/api/kova): the new Kova site's read-only data, in the shapes its
+src/data/api.js reads (PrizePicks, line moves and kept lines stubbed)."""
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("kova_under_test", ROOT / "kova_data.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def row(player_id, market, line, modifier="standard", starts="2026-12-09T00:00:00+00:00"):
+    return {"playerId": player_id, "marketKey": market, "market": "Points", "line": line, "modifier": modifier,
+            "startsAt": starts, "gameState": "pre"}
+
+
+class KovaTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.kova = load()
+
+    def test_team_codes(self):
+        self.assertEqual(self.kova.kova("GS"), "GSW")
+        self.assertEqual(self.kova.kova("UTAH"), "UTA")
+        self.assertEqual(self.kova.kova("BOS"), "BOS")
+        self.assertEqual(self.kova.espn_code("WAS"), "WSH")
+        self.assertEqual(self.kova.espn_code("ATL"), "ATL")
+
+    def test_prizepicks_tiers_and_moves(self):
+        import line_moves
+        w = self.kova._wnba()
+        board = {"rows": [row("1", "player_points", 26.5), row("1", "player_points", 24.5, "goblin"),
+                          row("1", "player_points", 29.5, "demon"), row("1", "player_points", 31.5, "demon"),
+                          row("2", "player_points", 10.5), row("1", "player_rebounds", 3.5, "goblin")]}
+        moves = [{"kind": "line", "stat": "Points", "from": 25.5, "to": 26.5, "at": "2026-12-08T18:00:00+00:00",
+                  "startsAt": "2026-12-09T00:00:00+00:00"},
+                 {"kind": "line", "stat": "Points", "from": 24.5, "to": 25.5, "at": "2026-12-08T16:00:00+00:00",
+                  "startsAt": "2026-12-09T00:00:00+00:00"},
+                 {"kind": "line", "stat": "Rebounds", "from": 3.5, "to": 4.5, "at": "2026-12-08T16:00:00+00:00"}]
+        with mock.patch.object(w, "_nba_board", return_value=board), \
+                mock.patch.object(line_moves, "player_moves", return_value=moves), \
+                mock.patch.object(line_moves, "checked", return_value={"nba": "2026-12-08T19:00:00+00:00"}):
+            lines = self.kova._prizepicks("1", "Jalen Brunson")
+        # Rebounds has only a goblin: no standard line, so no entry.
+        self.assertEqual(sorted(lines), ["pts"])
+        points = lines["pts"]
+        self.assertEqual(points["standard"], 26.5)
+        self.assertEqual(points["goblins"], [24.5])
+        self.assertEqual(points["demons"], [29.5, 31.5])
+        self.assertEqual(points["opened"], 24.5)
+        self.assertEqual([move["to"] for move in points["moves"]], [26.5, 25.5])
+        self.assertEqual(points["checked"], "2026-12-08T19:00:00+00:00")
+
+    def test_trends_keep_lines_his_last_ten_clear(self):
+        w = self.kova._wnba()
+        board = {"rows": [row("1", "player_points", 20.5), row("2", "player_points", 20.5),
+                          row("1", "player_points", 18.5, "goblin")]}
+        logs = lambda scores: [{"seasonKind": "regular", "values": {"player_points": score}} for score in scores]
+        histories = {"1": logs([10, 22, 25, 30, 18, 24, 26, 21, 23, 27, 28]), "2": logs([10] * 12)}
+        with mock.patch.object(w, "_nba_board", return_value=board), \
+                mock.patch.object(w, "_history", side_effect=lambda player_id, league: histories[player_id]):
+            found = self.kova.build_trends()
+        self.assertEqual(len(found["rows"]), 1)
+        trend = found["rows"][0]
+        self.assertEqual((trend["id"], trend["stat"], trend["line"]), ("1", "pts", 20.5))
+        # Newest first: 28, 27, 23, 21 over, then 26, 24 over, 18 under...
+        self.assertEqual(trend["hits"], [1, 1, 1, 1, 1, 1, 0, 1, 1, 1])
+        self.assertEqual(trend["streak"], 6)
+
+    def test_three_point_pct_counts_each_attempt_once(self):
+        from backend.sports.wnba.league import FIELDS
+        def player(tpm, tpa):
+            values = dict.fromkeys(FIELDS, 0)
+            values.update(min=30, tpm=tpm, tpa=tpa)
+            return ["p", 1] + [values[field] for field in FIELDS]
+        game = lambda own, opp: {"own": {"p": [player(*own)]}, "opp": {"p": [player(*opp)]}}
+        found = self.kova._three_point_pct({"AAA": [game((4, 10), (3, 10))], "BBB": [game((3, 10), (4, 10))]})
+        self.assertEqual(found["off"]["AAA"], [40.0, 1])
+        self.assertEqual(found["def"]["AAA"], [30.0, 1])
+        self.assertEqual(found["off"]["BBB"], [30.0, 2])
+
+    def test_unknown_and_bad_requests(self):
+        self.assertEqual(self.kova.answer("nope", {})[0], 404)
+        self.assertEqual(self.kova.answer("player", {"id": ["abc"]})[0], 400)
+        self.assertEqual(self.kova.answer("starters", {"team": ["A1"]})[0], 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,580 @@
+"""Kova's data (the new research site, santos4yu/kova): one read-only
+endpoint (/api/kova, routed by dev_server.py; kept out of api/ so the
+handler count stays inside its budget) that answers in exactly the shapes Kova's src/data/api.js reads,
+built on the code this site already has. No member login (Kova is a public
+research page), nothing written but caches, and every answer kept a few
+minutes in KV so a free server isn't rebuilding it for each visit.
+
+    /api/kova?resource=league            teams, players, tonight's games, injuries,
+                                         defense vs position, team ranks, pace, zones
+    /api/kova?resource=player&id=<espn>  his game log, shot zones, usage, PrizePicks
+    /api/kova?resource=starters&team=X   starters who faced X, with their lines that night
+    /api/kova?resource=trends            tonight's standard lines his last 10 games clear
+
+Team codes are Kova's (GSW, NYK, SAS, NOP, UTA, WAS), not ESPN's short ones.
+Defense ranks keep this code's order (1 = allows the fewest); Kova flips them
+on screen.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, wait
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from v2.board import store  # noqa: E402
+
+# ESPN's short team codes -> Kova's.
+TO_KOVA = {"GS": "GSW", "NY": "NYK", "SA": "SAS", "NO": "NOP", "UTAH": "UTA", "WSH": "WAS"}
+FROM_KOVA = {kova: espn for espn, kova in TO_KOVA.items()}
+# The stats Kova shows, as context.STAT_KEYS names them -> Kova's key.
+DVP_STATS = {"pts": "pts", "reb": "reb", "ast": "ast", "tpm": "tpm", "stl": "stl", "blk": "blk", "to": "tov"}
+# The board's market keys -> Kova's stat keys.
+MARKETS = {"player_points": "pts", "player_rebounds": "reb", "player_assists": "ast", "player_threes": "tpm",
+           "player_steals": "stl", "player_blocks": "blk", "player_turnovers": "tov",
+           "player_points_rebounds": "pr", "player_points_assists": "pa", "player_rebounds_assists": "ra",
+           "player_points_rebounds_assists": "pra"}
+# Trends: the stats listed, and how many of his last 10 a line must clear.
+TREND_STATS = ("pts", "reb", "ast", "tpm", "pra")
+TREND_MIN_HITS = 6
+TREND_ROWS = 60
+POSITION = {"PG": "G", "SG": "G", "G": "G", "SF": "F", "PF": "F", "F": "F", "C": "C"}
+POSITION_NAME = {"G": "Guard", "F": "Forward", "C": "Center"}
+
+KEEP = {"league": 10 * 60, "player": 10 * 60, "starters": 30 * 60, "trends": 15 * 60}
+PREFIX = "kova:v1"
+_memory: dict = {}
+_building: dict = {}
+_lock = threading.Lock()
+
+
+def kova(code):
+    code = str(code or "").upper()
+    return TO_KOVA.get(code, code)
+
+
+def espn_code(code):
+    code = str(code or "").upper()
+    return FROM_KOVA.get(code, code)
+
+
+def _wnba():
+    """api/wnba.py, the module dev_server already loaded when it did (so its
+    caches are shared), else loaded here."""
+    module = sys.modules.get("api_wnba")
+    if module is None:
+        spec = importlib.util.spec_from_file_location("api_wnba", ROOT / "api" / "wnba.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["api_wnba"] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+# ---------------------------------------------------------------- keeping
+
+def kept(name, seconds, build):
+    """build(), kept `seconds` in this server's memory and in KV. One build
+    per name at a time; a second asker waits for it."""
+    now = time.time()
+    hit = _memory.get(name)
+    if hit and now - hit[0] < seconds:
+        return hit[1]
+    with _lock:
+        gate = _building.setdefault(name, threading.Lock())
+    with gate:
+        hit = _memory.get(name)
+        if hit and time.time() - hit[0] < seconds:
+            return hit[1]
+        try:
+            raw = store.get(f"{PREFIX}:{name}")
+            envelope = json.loads(raw) if raw else None
+            if envelope and time.time() - float(envelope.get("at", 0)) < seconds:
+                _memory[name] = (float(envelope["at"]), envelope["value"])
+                return envelope["value"]
+        except Exception:  # noqa: BLE001 -- storage down: build it
+            pass
+        value = build()
+        _memory[name] = (time.time(), value)
+        if len(_memory) > 400:
+            for key in sorted(_memory, key=lambda key: _memory[key][0])[:100]:
+                _memory.pop(key, None)
+        try:
+            store.set(f"{PREFIX}:{name}", json.dumps({"at": time.time(), "value": value}, separators=(",", ":")),
+                      ex=seconds * 2)
+        except Exception:  # noqa: BLE001 -- kept in memory only
+            pass
+        return value
+
+
+def _season():
+    """This NBA season as stored (league.py), last season's games joined in
+    early on (opportunity.blend), and this season's alone."""
+    from backend.sports.wnba import league, opportunity
+    w = _wnba()
+    season = league.current_season(league="nba")
+    own = league.ensure(season, "nba") or {}
+    payload = own
+    games = len(own.get("games") or {})
+    teams = len({team for game in (own.get("games") or {}).values() for team in (game.get("t") or {})}) or 1
+    if games * 2 / teams < opportunity.BLEND_GAMES:
+        previous = w._last_season(season, "nba")
+        if previous:
+            payload = opportunity.blend(previous, own) if games else previous
+    return season, own, payload
+
+
+# ---------------------------------------------------------------- league
+
+def _tonight_games(now=None):
+    """Each NBA game from three hours ago to 36 hours ahead (ESPN's
+    scoreboard), with its injury report and prices (matchup.matchup)."""
+    from backend.sports.wnba import matchup
+    w = _wnba()
+    now = now or datetime.now(timezone.utc)
+    east = now - timedelta(hours=5)
+    games = sorted((game for offset in (0, 1) for game in w._safe(w._nba_day, (east + timedelta(days=offset)).strftime("%Y%m%d"), [])
+                    if now - timedelta(hours=3) < game["start"] < now + timedelta(hours=36)), key=lambda game: game["start"])
+
+    def report(game):
+        try:
+            return game, matchup.matchup(game["id"], "nba")
+        except Exception:  # noqa: BLE001 -- that game shows without its report
+            return game, {}
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return list(pool.map(report, games))
+
+
+def _injury(item):
+    note = " · ".join(part for part in (item.get("injury"), item.get("detail")) if part)
+    return {"name": item.get("name"), "id": item.get("id"), "pos": POSITION.get(str(item.get("position") or "").upper(), item.get("position") or ""),
+            "status": item.get("status") or "", "note": note}
+
+
+def _records(schedule):
+    """team -> "W-L" from the stored schedule's finals."""
+    wins, losses = defaultdict(int), defaultdict(int)
+    for game in schedule or []:
+        score = game.get("score")
+        if not game.get("completed") or not score or len(score) != 2:
+            continue
+        (a, pa), (b, pb) = score.items()
+        if pa is None or pb is None or pa == pb:
+            continue
+        winner, loser = (a, b) if pa > pb else (b, a)
+        wins[winner] += 1
+        losses[loser] += 1
+    return {team: f"{wins[team]}-{losses[team]}" for team in set(wins) | set(losses)}
+
+
+def _last_played(schedule, before):
+    """team -> the date of its last finished game before `before`."""
+    last = {}
+    for game in schedule or []:
+        if not game.get("completed"):
+            continue
+        try:
+            when = datetime.fromisoformat(str(game.get("date")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when >= before:
+            continue
+        for team in (game.get("home"), game.get("away")):
+            if team and (team not in last or when > last[team]):
+                last[team] = when
+    return last
+
+
+def _three_point_pct(by_team):
+    """{"off": team -> [3-point %, rank 1 = best], "def": team -> [% allowed,
+    rank 1 = lowest]}. Worked out here: context.team_stats counts each
+    3-point attempt twice (tpa is in its STAT_KEYS and added again), which
+    halves its tpPct."""
+    from backend.sports.wnba.league import FIELDS
+    made, tried = FIELDS.index("tpm") + 2, FIELDS.index("tpa") + 2
+    out = {"off": {}, "def": {}}
+    for which, side in (("off", "own"), ("def", "opp")):
+        values = {}
+        for team, games in by_team.items():
+            rows = [row for game in games for row in game[side]["p"]]
+            attempts = sum(row[tried] or 0 for row in rows)
+            values[team] = round(100 * sum(row[made] or 0 for row in rows) / attempts, 1) if attempts else None
+        ordered = sorted((value for value in values.values() if value is not None), reverse=which == "off")
+        out[which] = {team: [value, ordered.index(value) + 1] for team, value in values.items() if value is not None}
+    return out
+
+
+def build_league():
+    from backend.sports.wnba import context, opportunity
+    w = _wnba()
+    season, own, payload = _season()
+    by_team = context.team_games(payload) if payload.get("games") else {}
+    own_by_team = context.team_games(own) if own.get("games") else {}
+    # Defense vs position from this season's games once every team has
+    # played (as the old site's league context does), else the blend.
+    dvp_games = own_by_team if own_by_team and set(by_team) <= set(own_by_team) else by_team
+    dvp_players = (own if dvp_games is own_by_team else payload).get("players") or {}
+    table = context.defense_vs_position(dvp_games, dvp_players) if dvp_games else {}
+    dvp = {}
+    for team, positions in table.items():
+        dvp[kova(team)] = {}
+        for position, cell in positions.items():
+            stats = cell.get("stats") or {}
+            row = {kova_key: {window: (stats.get(key) or {}).get(window) or [None, None] for window in ("szn", "l10", "l5")}
+                   for key, kova_key in DVP_STATS.items()}
+            if any(value[1] for windows in row.values() for value in windows.values()):
+                dvp[kova(team)][position] = row
+
+    ranks = {}
+    stats = context.team_stats(by_team) if by_team else {}
+    three = _three_point_pct(by_team)
+    pace = opportunity.team_table(by_team) if by_team else {"teams": {}, "league": {}}
+    for team, row in stats.items():
+        poss = (pace["teams"].get(team) or {}).get("poss") or [None, None]
+        side = lambda which: {"pts": row[which]["pts"], "reb": row[which]["reb"], "ast": row[which]["ast"],
+                              "tpp": three[which].get(team) or [None, None], "pace": poss}
+        ranks[kova(team)] = {"off": side("off"), "def": side("def")}
+    zones, league_zones = context.zone_defense(by_team) if by_team else ({}, {})
+
+    teams = {}
+    for abbr, team in (payload.get("teams") or {}).items():
+        color = str(team.get("color") or "").strip("#")
+        teams[kova(abbr)] = {"name": team.get("short") or team.get("name"), "full": team.get("name"),
+                             "color": f"#{color}" if color else "#2b2d35"}
+
+    now = datetime.now(timezone.utc)
+    records = _records(payload.get("schedule"))
+    reports = _tonight_games(now)
+    games, injuries, starts = [], {}, {}
+    for game, report in reports:
+        home, away = game["home"]["abbr"], game["away"]["abbr"]
+        odds = report.get("odds") or {}
+        no_vig = odds.get("noVig") or {}
+        for side, other in (("home", "away"), ("away", "home")):
+            abbr = game[side]["abbr"]
+            if abbr not in starts:
+                starts[abbr] = game["start"]
+            listed = (report.get("injuries") or {}).get(abbr)
+            if listed is not None and kova(abbr) not in injuries:
+                injuries[kova(abbr)] = [_injury(item) for item in listed]
+        games.append({"id": game["id"], "startsAt": game["start"].isoformat(), "state": game.get("state"),
+                      "home": {"team": kova(home), "record": records.get(home), "price": (odds.get("home") or {}).get("moneyline"),
+                               "chance": no_vig.get("home")},
+                      "away": {"team": kova(away), "record": records.get(away), "price": (odds.get("away") or {}).get("moneyline"),
+                               "chance": no_vig.get("away")},
+                      "spread": (odds.get("home") or {}).get("spread"), "total": odds.get("total")})
+    # Days of rest before each team's next game.
+    rest = {}
+    for abbr, start in starts.items():
+        last = _last_played(payload.get("schedule"), start).get(abbr)
+        if last:
+            rest[kova(abbr)] = max(0, ((start - timedelta(hours=5)).date() - (last - timedelta(hours=5)).date()).days - 1)
+
+    players = []
+    try:
+        directory = w._roster_directory("nba")
+    except Exception:  # noqa: BLE001 -- search waits for ESPN's rosters
+        directory = {"players": {}}
+    seen = set()
+    for entries in (directory.get("players") or {}).values():
+        for entry in entries:
+            if not entry.get("id") or entry["id"] in seen or not entry.get("teamAbbr"):
+                continue
+            seen.add(entry["id"])
+            pos = POSITION.get(str(entry.get("position") or "").upper(), "F")
+            players.append({"id": str(entry["id"]), "name": entry.get("name"), "team": kova(entry["teamAbbr"]),
+                            "pos": pos, "position": POSITION_NAME[pos], "jersey": entry.get("jersey")})
+    players.sort(key=lambda item: item["name"] or "")
+
+    return {"season": season, "builtAt": payload.get("builtAt"), "teamCount": len(by_team),
+            "games": games, "injuries": injuries, "rest": rest, "teams": teams, "players": players,
+            "dvp": dvp, "teamRanks": ranks, "zoneDefense": {kova(team): {zone: value[:2] for zone, value in row.items()} for team, row in zones.items()},
+            "leagueZones": league_zones, "leaguePace": (pace.get("league") or {}).get("poss"),
+            "fetchedAt": now.isoformat()}
+
+
+# ---------------------------------------------------------------- player
+
+def _score(text):
+    try:
+        own, other = str(text or "").split()[0].split("-")
+        return [int(own), int(other)]
+    except (ValueError, IndexError):
+        return None
+
+
+def _game_rows(player_id, season, notes):
+    """His games, newest first, in Kova's shape."""
+    w = _wnba()
+    rows = [row for row in w._nba_gamelog(player_id).get("rows", []) if (row.get("minutes") or 0) > 0]
+    rows.sort(key=lambda row: row.get("date") or "")
+    out, previous = [], None
+    for row in rows:
+        box, values = row.get("box") or {}, row.get("values") or {}
+        when = datetime.fromisoformat(str(row["date"]).replace("Z", "+00:00")) - timedelta(hours=5)
+        rest = max(0, (when.date() - previous.date()).days - 1) if previous else 3
+        previous = when
+        score = _score(row.get("score"))
+        note = notes.get(str(row.get("gameId"))) or {}
+        kind = {"regular": "reg", "preseason": "pre", "postseason": "post"}.get(row.get("seasonKind"), "reg")
+        out.append({"id": str(row.get("gameId")), "date": when.date().isoformat(), "season": row.get("season"),
+                    "current": row.get("season") == season, "type": kind, "opp": kova(row.get("opponent")),
+                    "team": kova(row.get("team")), "home": bool(row.get("isHome")), "win": row.get("result") == "W",
+                    "margin": (score[0] - score[1]) if score else 0, "score": score, "min": box.get("min") or 0,
+                    "pts": box.get("pts") or 0, "reb": box.get("reb") or 0, "ast": box.get("ast") or 0,
+                    "tpm": box.get("tpm") or 0, "stl": box.get("stl") or 0, "blk": box.get("blk") or 0,
+                    "tov": box.get("to") or 0, "pf": box.get("pf"), "fgm": box.get("fgm"), "fga": box.get("fga"),
+                    "tpa": box.get("tpa"), "ftm": box.get("ftm"), "fta": box.get("fta"),
+                    "oreb": values.get("player_offensive_rebounds"), "dreb": values.get("player_defensive_rebounds"),
+                    "rest": rest, "usage": note.get("usage"), "started": note.get("started"),
+                    "without": [item["name"] for item in note.get("out") or [] if item.get("name")],
+                    "oppOut": [{"name": item.get("name"), "pos": POSITION.get(str(item.get("pos") or "").upper(), item.get("pos") or "")}
+                               for item in note.get("oppOut") or []]})
+    out.reverse()
+    return out
+
+
+def _zones(payload, player_id):
+    from backend.sports.wnba.league import ZONES
+    zones = {zone: [0, 0] for zone in ZONES}
+    found = False
+    for game in (payload.get("games") or {}).values():
+        for side in (game.get("t") or {}).values():
+            for pid, index, made, attempts in side.get("z") or []:
+                if pid == player_id:
+                    zones[ZONES[index]][0] += made
+                    zones[ZONES[index]][1] += attempts
+                    found = True
+    return zones if found else None
+
+
+def _prizepicks(player_id, name):
+    """His PrizePicks lines tonight by Kova stat: the standard line, goblins
+    and demons, and the standard line's moves (line_moves), newest first."""
+    import line_moves
+    w = _wnba()
+    try:
+        board = w._nba_board(include_history=False).get("rows") or []
+    except Exception:  # noqa: BLE001 -- PrizePicks down: no lines
+        return {}
+    lines = {}
+    for row in board:
+        stat = MARKETS.get(row.get("marketKey"))
+        if str(row.get("playerId") or "") != player_id or not stat or row.get("gameState") not in (None, "pre"):
+            continue
+        entry = lines.setdefault(stat, {"standard": None, "goblins": [], "demons": [], "startsAt": row.get("startsAt"),
+                                        "stat": row.get("market")})
+        kind = row.get("modifier") or "standard"
+        if kind == "goblin":
+            entry["goblins"].append(row["line"])
+        elif kind == "demon":
+            entry["demons"].append(row["line"])
+        else:
+            entry["standard"] = row["line"]
+    lines = {stat: entry for stat, entry in lines.items() if entry["standard"] is not None}
+    if not lines:
+        return {}
+    try:
+        moves, checked = line_moves.player_moves("nba", name), line_moves.checked().get("nba")
+    except Exception:  # noqa: BLE001 -- the lines stand without their moves
+        moves, checked = [], None
+    for stat, entry in lines.items():
+        entry["goblins"] = sorted(set(entry["goblins"]))
+        entry["demons"] = sorted(set(entry["demons"]))
+        mine = [move for move in moves if move.get("kind") == "line"
+                and MARKETS.get(w._market_of(line_moves.norm(move.get("stat")))) == stat
+                and (not entry["startsAt"] or not move.get("startsAt") or str(move["startsAt"])[:10] == str(entry["startsAt"])[:10])]
+        entry["moves"] = [{"at": move.get("at"), "from": move.get("from"), "to": move.get("to")} for move in mine]
+        entry["opened"] = mine[-1]["from"] if mine else entry["standard"]
+        entry["checked"] = checked
+    return lines
+
+
+def build_player(player_id):
+    from backend.sports.wnba import context
+    season, own, payload = _season()
+    notes = context.game_notes([own], player_id) if own.get("games") else {}
+    games = _game_rows(player_id, season, notes)
+    current = [game for game in games if game["current"] and game["type"] != "pre"]
+    used = [game["usage"] for game in current if game.get("usage") is not None]
+    usage = {"season": round(sum(used) / len(used), 1), "l5": round(sum(used[:5]) / len(used[:5]), 1)} if len(used) >= 3 else None
+    name = ""
+    for entries in (_wnba()._roster_directory("nba").get("players") or {}).values():
+        for entry in entries:
+            if str(entry.get("id")) == player_id:
+                name = entry.get("name") or ""
+    return {"id": player_id, "season": season, "games": games, "shots": _zones(own, player_id) if own.get("games") else None,
+            "usage": usage, "prizepicks": _prizepicks(player_id, name) if name else {},
+            "fetchedAt": datetime.now(timezone.utc).isoformat()}
+
+
+# ---------------------------------------------------------------- starters vs a team
+
+def _archive(days):
+    """day -> {player (line_moves.norm): {Kova stat: line}}, every day in one read."""
+    import line_archive
+    import line_moves
+    w = _wnba()
+    days = sorted(set(days))
+    try:
+        reply = line_moves._pipeline([["HGETALL", line_archive.key("nba", day)] for day in days]) or []
+    except Exception:  # noqa: BLE001 -- the games show without their lines
+        reply = []
+    out = {}
+    for day, flat in zip(days, reply):
+        kept = {}
+        for field, value in zip((flat or [])[0::2], (flat or [])[1::2]):
+            player, _, stat = str(field).partition("|")
+            key = MARKETS.get(w._market_of(stat))
+            try:
+                if key:
+                    kept.setdefault(player, {})[key] = float(value)
+            except (TypeError, ValueError):
+                continue
+        out[day] = kept
+    return out
+
+
+def build_starters(team):
+    """Every starter who faced `team` this season, by G / F / C, newest
+    first, with his standard PrizePicks line that night when it was kept."""
+    import line_moves
+    from backend.sports.wnba import context
+    from backend.sports.wnba.league import FIELDS
+    index = {name: number + 2 for number, name in enumerate(FIELDS)}
+    _, own, _ = _season()
+    games = context.team_games(own).get(espn_code(team), []) if own.get("games") else []
+    players = own.get("players") or {}
+    days = {game["id"]: (datetime.fromisoformat(str(game["date"]).replace("Z", "+00:00")) - timedelta(hours=6)).date().isoformat()
+            for game in games}
+    lines = _archive(days.values())
+    out = {"G": [], "F": [], "C": []}
+    for game in reversed(games):
+        for row in game["opp"]["p"]:
+            if not row[1] or not row[index["min"]]:
+                continue
+            person = players.get(row[0]) or ["", ""]
+            position = context.primary_position(person)
+            if position not in out:
+                continue
+            value = lambda key: row[index[key]] or 0
+            out[position].append({"date": days[game["id"]], "name": person[0], "espnId": row[0], "team": kova(game["opponent"]),
+                                  "atTeam": bool(game["home"]), "started": True, "min": value("min"),
+                                  "pts": value("pts"), "reb": value("reb"), "ast": value("ast"), "tpm": value("tpm"),
+                                  "stl": value("stl"), "blk": value("blk"), "tov": value("to"),
+                                  "lines": lines.get(days[game["id"]], {}).get(line_moves.norm(person[0])) or None})
+    return {"team": team, "positions": out, "fetchedAt": datetime.now(timezone.utc).isoformat()}
+
+
+# ---------------------------------------------------------------- trends
+
+TREND_BUDGET = 25
+
+
+def build_trends():
+    """Tonight's standard lines (points, rebounds, assists, threes, PRA)
+    that his last 10 games cleared at least TREND_MIN_HITS times, best
+    first. Players whose games can't be read in time are left for the next
+    build (their logs are kept by then)."""
+    w = _wnba()
+    try:
+        board = w._nba_board(include_history=False).get("rows") or []
+    except Exception:  # noqa: BLE001 -- no PrizePicks: no trends
+        return {"rows": [], "fetchedAt": datetime.now(timezone.utc).isoformat()}
+    wanted = [row for row in board if row.get("playerId") and (row.get("modifier") or "standard") == "standard"
+              and MARKETS.get(row.get("marketKey")) in TREND_STATS and row.get("gameState") in (None, "pre")]
+    ids = sorted({str(row["playerId"]) for row in wanted})
+    histories = {}
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        futures = {pool.submit(w._history, player_id, "nba"): player_id for player_id in ids}
+        done, _ = wait(futures, timeout=TREND_BUDGET)
+        for future in done:
+            try:
+                histories[futures[future]] = future.result()
+            except Exception:  # noqa: BLE001
+                continue
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    rows = []
+    for row in wanted:
+        logs = [log for log in histories.get(str(row["playerId"])) or [] if log.get("seasonKind") != "preseason"]
+        values = [(log.get("values") or {}).get(row["marketKey"]) for log in logs]
+        values = [value for value in values if value is not None][-10:]
+        if len(values) < 10:
+            continue
+        hits = [value > row["line"] for value in reversed(values)]
+        if sum(hits) < TREND_MIN_HITS:
+            continue
+        streak = 0
+        for hit in hits:
+            if not hit:
+                break
+            streak += 1
+        rows.append({"id": str(row["playerId"]), "stat": MARKETS[row["marketKey"]], "line": row["line"],
+                     "hits": [1 if hit else 0 for hit in hits], "streak": streak, "league": "NBA"})
+    rows.sort(key=lambda item: (-sum(item["hits"]), -item["streak"]))
+    return {"rows": rows[:TREND_ROWS], "players": len(histories), "asked": len(ids),
+            "fetchedAt": datetime.now(timezone.utc).isoformat()}
+
+
+# ---------------------------------------------------------------- handler
+
+def answer(resource, query):
+    arg = lambda name: (query.get(name) or [""])[0].strip()
+    if resource == "league":
+        return 200, kept("league", KEEP["league"], build_league)
+    if resource == "player":
+        player_id = arg("id")
+        if not player_id.isdigit() or len(player_id) > 12:
+            return 400, {"error": "A player id is required."}
+        return 200, kept(f"player:{player_id}", KEEP["player"], lambda: build_player(player_id))
+    if resource == "starters":
+        team = arg("team").upper()
+        if not team.isalpha() or not 2 <= len(team) <= 4:
+            return 400, {"error": "A team is required."}
+        return 200, kept(f"starters:{team}", KEEP["starters"], lambda: build_starters(team))
+    if resource == "trends":
+        return 200, kept("trends", KEEP["trends"], build_trends)
+    return 404, {"error": "Unknown resource."}
+
+
+class handler(BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.end_headers()
+
+    def do_GET(self):
+        query = parse_qs(urlparse(self.path).query)
+        resource = (query.get("resource") or [""])[0]
+        try:
+            status, payload = answer(resource, query)
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            status, payload = 503, {"error": "Kova's data is temporarily unavailable."}
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "public, max-age=60, stale-while-revalidate=300" if status == 200 else "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)

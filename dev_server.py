@@ -40,13 +40,16 @@ except ImportError:
     pass
 
 
-def _load_handler(rel_path: str):
+def _load_handler(rel_path: str, file_path: Path | None = None):
     """Import an api/*.py handler module by file path -- needed because
     "team-insights.py" has a hyphen, not a valid `import` module name."""
-    file_path = API_DIR / rel_path
+    file_path = file_path or API_DIR / rel_path
     mod_name = "api_" + rel_path.replace("/", "_").replace("-", "_").replace(".py", "")
     spec = _ilu.spec_from_file_location(mod_name, file_path)
     mod = _ilu.module_from_spec(spec)
+    # Registered, so a handler that reads another's code (kova_data.py reads
+    # api/wnba.py) shares its caches instead of loading a second copy.
+    sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
     return mod.handler
 
@@ -68,6 +71,8 @@ ROUTES = {
     "/api/wnba": _load_handler("wnba.py"),
     "/api/session": _load_handler("session.py"),
     "/api/mlb-logo": _load_handler("mlb-logo.py"),
+    # Kova (santos4yu/kova), the new research site: read-only, no login.
+    "/api/kova": _load_handler("kova.py", Path(__file__).parent / "kova_data.py"),
 }
 
 
@@ -100,7 +105,9 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
-        self.send_header("Cross-Origin-Resource-Policy", "same-site")
+        # Kova's pages live on another address and read /api/kova.
+        kova = urlparse(self.path).path == "/api/kova"
+        self.send_header("Cross-Origin-Resource-Policy", "cross-origin" if kova else "same-site")
         if urlparse(self.path).path == "/index.html" or urlparse(self.path).path == "/":
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         super().end_headers()

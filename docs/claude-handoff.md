@@ -1,6 +1,6 @@
 # Handoff for the next Claude session
 
-Last updated 2026-11-11 (the game page redesigned for computers around the Matchup card; no second win chance on phones. Before that, a Matchup tab on every game, after PickFinder's moneyline card. Before that, live NBA games after midnight Eastern stay in the games list. Before that, the moneyline Generator's NBA + NFL parlays: a leg from each league, a league with no games that day bringing its next ones. Before that, the Game Predictor on a laptop: the games list and the picked game side by side, the game in two columns. Before that, the admin's record in History: every moneyline the model picks, kept and settled on its own, the season so far replayed; the prop generator's plays and the Props tab's top picks. Before that, the NBA prop generator reads each pick's game in full and makes the call: who's out and back with his splits, minutes, the game line, blowout chances, pace, defense, rest; plays and passes. Before that, Game Predictor live games: a game on its own clock, then the feed, live props, our pick live, swings, stretches, alerts and live games first in the list; before that, Game Predictor: each game its own page with tabs, the pick full screen; picks only when saved, Kalshi-style markets, swipe up to save, live charts; redesigned as one full page with a day-by-day moneyline generator; best picks and parlay builder; v2 live: two predictions, warnings, EV, daily snapshots; the Game Predictor: NBA and NFL winners, final scores, edges and a settled history, a new section that starts off; before that the News card, the parlay builder and slip fixes, and Defense vs position). Read this, then CLAUDE.md's rules, before starting.
+Last updated 2026-12-08 (Kova's data endpoint, /api/kova, for the new site santos4yu/kova. Before that, 2026-11-11: the game page redesigned for computers around the Matchup card; no second win chance on phones. Before that, a Matchup tab on every game, after PickFinder's moneyline card. Before that, live NBA games after midnight Eastern stay in the games list. Before that, the moneyline Generator's NBA + NFL parlays: a leg from each league, a league with no games that day bringing its next ones. Before that, the Game Predictor on a laptop: the games list and the picked game side by side, the game in two columns. Before that, the admin's record in History: every moneyline the model picks, kept and settled on its own, the season so far replayed; the prop generator's plays and the Props tab's top picks. Before that, the NBA prop generator reads each pick's game in full and makes the call: who's out and back with his splits, minutes, the game line, blowout chances, pace, defense, rest; plays and passes. Before that, Game Predictor live games: a game on its own clock, then the feed, live props, our pick live, swings, stretches, alerts and live games first in the list; before that, Game Predictor: each game its own page with tabs, the pick full screen; picks only when saved, Kalshi-style markets, swipe up to save, live charts; redesigned as one full page with a day-by-day moneyline generator; best picks and parlay builder; v2 live: two predictions, warnings, EV, daily snapshots; the Game Predictor: NBA and NFL winners, final scores, edges and a settled history, a new section that starts off; before that the News card, the parlay builder and slip fixes, and Defense vs position). Read this, then CLAUDE.md's rules, before starting.
 
 ## Working with the owner
 
@@ -57,6 +57,48 @@ Last updated 2026-11-11 (the game page redesigned for computers around the Match
   minutes. Scores are worked out on the phone, so without this a phone kept
   old scores until the app was fully closed. Phones on a build from before
   this need one full close and reopen to pick it up.
+
+### Dec 8: /api/kova, the data for the new Kova site
+
+The owner is building a new site, Kova (repo santos4yu/kova, pages on
+Cloudflare). Its numbers come from this server on Render: Kova's Worker
+forwards its /api/* here, so Kova reads `/api/kova` from its own address.
+
+- `kova_data.py` (routed as /api/kova by dev_server.py; kept out of api/
+  so tests/test_function_budget.py's 12-handler budget holds). Read-only,
+  no member login, CORS open (`*`), `Cross-Origin-Resource-Policy:
+  cross-origin` for that path only. Resources:
+  - `league`: teams, every rostered player (ESPN roster directory), today's
+    and tomorrow's games with ESPN's injury reports and prices
+    (matchup.matchup: moneyline and the no-vig chance), rest days,
+    records, defense vs position (G/F/C, szn / l10 / l5, rank 1 = allows
+    the fewest), team ranks (points, rebounds, assists, 3-point %, pace),
+    zone defense and the league's zones and pace. Kept 10 minutes.
+  - `player&id=<espn id>`: his last two seasons of games (_nba_gamelog) with
+    usage, teammates and opponents out (context.game_notes), shot zones,
+    and his PrizePicks lines tonight (standard, goblins, demons) with the
+    standard line's moves (line_moves.player_moves). Kept 10 minutes.
+  - `starters&team=X`: every starter who faced X this season by G/F/C, with
+    his standard PrizePicks line that night from line_archive. 30 minutes.
+  - `trends`: tonight's standard lines (points, rebounds, assists, threes,
+    PRA) that his last 10 cleared 6+ times. 15 minutes; histories it can't
+    read within 25 s are left for the next build.
+  Everything is kept in memory and in KV under `kova:v1:*`.
+- Team codes go out in Kova's spelling (GSW, NYK, SAS, NOP, UTA, WAS).
+- Found while building it, not changed: context._totals counts each 3-point
+  (and field-goal / free-throw) attempt twice (`tpa`, `fga`, `fta` are in
+  STAT_KEYS and added again), so team_stats' `tpPct` and `fgPct` come out
+  about half the real number (BOS 18.2% instead of 36.4%). Kova works its
+  own out (kova_data._three_point_pct). Fixing _totals changes numbers the
+  old pages show, so it's the owner's call.
+- dev_server.py now registers each handler module in sys.modules (as
+  api_<name>), so kova_data.py reuses api/wnba.py's loaded copy and caches.
+- Tests: tests/test_kova_api.py (PrizePicks tiers and moves, trends, the
+  3-point %, team codes, bad requests).
+- Limits: the line history (line_moves, line_archive) started fresh with the
+  new Upstash database, so old nights have no saved lines and moves begin
+  from when the timer started checking. NBA.com tracking (rebound chances,
+  potential assists per game) still only comes through the phone relay.
 
 ### Nov 24 (a): moving to Render's free plan
 

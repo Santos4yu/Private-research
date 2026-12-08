@@ -30,7 +30,8 @@ class DevServerTests(unittest.TestCase):
     def test_every_api_file_has_a_route(self):
         routed = {path.split("/")[-1] for path in self.server.ROUTES}
         files = {path.stem for path in (ROOT / "api").glob("*.py")}
-        self.assertEqual(files, routed)
+        # /api/kova is served from kova_data.py, outside api/ (the handler budget).
+        self.assertEqual(files | {"kova"}, routed)
 
     def test_every_daily_job_is_read_and_due_once_at_its_minute(self):
         jobs = self.server.daily_jobs()
