@@ -136,14 +136,14 @@ def _season():
 # ---------------------------------------------------------------- league
 
 def _tonight_games(now=None):
-    """Each NBA game from three hours ago to 36 hours ahead (ESPN's
+    """Each NBA game from three hours ago to 72 hours ahead (ESPN's
     scoreboard), with its injury report and prices (matchup.matchup)."""
     from backend.sports.wnba import matchup
     w = _wnba()
     now = now or datetime.now(timezone.utc)
     east = now - timedelta(hours=5)
-    games = sorted((game for offset in (0, 1) for game in w._safe(w._nba_day, (east + timedelta(days=offset)).strftime("%Y%m%d"), [])
-                    if now - timedelta(hours=3) < game["start"] < now + timedelta(hours=36)), key=lambda game: game["start"])
+    games = sorted((game for offset in range(4) for game in w._safe(w._nba_day, (east + timedelta(days=offset)).strftime("%Y%m%d"), [])
+                    if now - timedelta(hours=3) < game["start"] < now + timedelta(hours=72)), key=lambda game: game["start"])
 
     def report(game):
         try:
@@ -562,7 +562,7 @@ def build_trends():
 def answer(resource, query):
     arg = lambda name: (query.get(name) or [""])[0].strip()
     if resource == "league":
-        return 200, kept("league", KEEP["league"], build_league)
+        return 200, kept("league-upcoming-v2", KEEP["league"], build_league)
     if resource == "player":
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
