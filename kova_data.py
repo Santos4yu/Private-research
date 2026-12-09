@@ -249,10 +249,20 @@ def similarity_index(payload):
     timeline = {}
 
     def snapshot():
-        return {team: {"pace": sum(cell["pace"]) / len(cell["pace"]) if len(cell["pace"]) >= 5 else None,
+        summary = {team: {"pace": sum(cell["pace"]) / len(cell["pace"]) if len(cell["pace"]) >= 5 else None,
                        "defense": {pos: {stat: sum(row[stat] for row in rows) / len(rows) for stat in TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov")}
                                    for pos, rows in cell["defense"].items() if len(rows) >= 5}}
                 for team, cell in totals.items()}
+        pace_ranks = context._rank({team: row["pace"] for team, row in summary.items()}, ascending=False)
+        for team, row in summary.items():
+            row["paceRank"] = pace_ranks.get(team)
+            row["defenseRanks"] = {}
+        for pos in ("G", "F", "C"):
+            for stat in TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov"):
+                ranks = context._rank({team: row["defense"].get(pos, {}).get(stat) for team, row in summary.items()}, ascending=False)
+                for team, rank in ranks.items():
+                    summary[team]["defenseRanks"].setdefault(pos, {})[stat] = rank
+        return summary
 
     by_day = defaultdict(list)
     for game in (payload.get("games") or {}).values():
@@ -289,7 +299,7 @@ def similarity_index(payload):
 
 
 def _similarity(own, season):
-    return kept(f"similarity:{season}", KEEP["league"], lambda: similarity_index(own))
+    return kept(f"similarity-ranks:{season}", KEEP["league"], lambda: similarity_index(own))
 
 
 def build_league():
@@ -493,7 +503,7 @@ def build_player(player_id):
             before = index["days"].get(day, {})
             ours, theirs = before.get(game["team"], {}), before.get(game["opp"], {})
             game["pregame"] = {"pace": (ours["pace"] + theirs["pace"]) / 2 if ours.get("pace") is not None and theirs.get("pace") is not None else None,
-                               "defense": theirs.get("defense", {})}
+                               "defense": theirs.get("defense", {}), "paceRank": theirs.get("paceRank"), "defenseRanks": theirs.get("defenseRanks", {})}
     current = [game for game in games if game["current"] and game["type"] != "pre"]
     used = [game["usage"] for game in current if game.get("usage") is not None]
     usage = {"season": round(sum(used) / len(used), 1), "l5": round(sum(used[:5]) / len(used[:5]), 1)} if len(used) >= 3 else None
@@ -622,12 +632,12 @@ def build_trends():
 def answer(resource, query):
     arg = lambda name: (query.get(name) or [""])[0].strip()
     if resource == "league":
-        return 200, kept("league-similarity-v1", KEEP["league"], build_league)
+        return 200, kept("league-similarity-v2", KEEP["league"], build_league)
     if resource == "player":
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
             return 400, {"error": "A player id is required."}
-        return 200, kept(f"player-similarity-v1:{player_id}", KEEP["player"], lambda: build_player(player_id))
+        return 200, kept(f"player-similarity-v2:{player_id}", KEEP["player"], lambda: build_player(player_id))
     if resource == "starters":
         team = arg("team").upper()
         if not team.isalpha() or not 2 <= len(team) <= 4:
