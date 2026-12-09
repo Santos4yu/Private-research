@@ -34,6 +34,18 @@ class KovaTests(unittest.TestCase):
         self.assertEqual(self.kova.espn_code("WAS"), "WSH")
         self.assertEqual(self.kova.espn_code("ATL"), "ATL")
 
+    def test_team_leaders_keep_ties_and_count_only_current_team(self):
+        from backend.sports.wnba.league import FIELDS
+        def box(pid, pts, ast):
+            values = {"pts": pts, "ast": ast}
+            return [pid, True, *(values.get(field, 0) for field in FIELDS)]
+        games = {"1": {"t": {"SA": {"p": [box("1", 8, 4), box("2", 10, 2)]}}},
+                 "2": {"t": {"SA": {"p": [box("1", 2, 3), box("3", 50, 20)]}}}}
+        roster = [{"id": pid, "team": team} for pid, team in
+                  [("1", "SAS"), ("2", "SAS"), ("3", "BOS")]]
+        self.assertEqual(self.kova.team_leaders({"games": games}, roster),
+                         {"SAS": {"1": ["pts", "ast"], "2": ["pts"]}})
+
     def test_prizepicks_tiers_and_moves(self):
         import line_moves
         w = self.kova._wnba()

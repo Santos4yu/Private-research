@@ -6,7 +6,7 @@ import {propFocus} from '../../prop-focus';
 import PropFocusTag from '../../PropFocusTag';
 import {MARKET_STAT,POSITIONS,baseMarket,dvpParams,ago,average,finite,fmt,hasPlayerContext,hasSplit,leagueOf,opponentOf,ordinal,playerContextParams,positionOf,price,rankTone,realGames,shortDate,signed,splitFilter,useWnba} from './wnba-research';
 import {useIsAdmin,QUIET} from '../../admin-notice.js';
-import Opportunity from './Opportunity';
+import Opportunity from './Opportunity.jsx';
 import {theirDefenders,theirSeasons} from './defenders';
 
 function Empty({children}){return <p className="mlb-context-note">{children}</p>;}
