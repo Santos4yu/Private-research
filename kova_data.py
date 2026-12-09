@@ -242,6 +242,56 @@ def team_leaders(own, players):
     return result
 
 
+def similarity_index(payload):
+    """Pregame season-to-date summaries, excluding every game on the target date."""
+    from backend.sports.wnba import context, opportunity
+    totals = defaultdict(lambda: {"pace": [], "defense": defaultdict(list)})
+    timeline = {}
+
+    def snapshot():
+        return {team: {"pace": sum(cell["pace"]) / len(cell["pace"]) if len(cell["pace"]) >= 5 else None,
+                       "defense": {pos: {stat: sum(row[stat] for row in rows) / len(rows) for stat in TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov")}
+                                   for pos, rows in cell["defense"].items() if len(rows) >= 5}}
+                for team, cell in totals.items()}
+
+    by_day = defaultdict(list)
+    for game in (payload.get("games") or {}).values():
+        if game.get("type") in (1, "pre"):
+            continue
+        by_day[str(game.get("date") or "")[:10]].append(game)
+    for day, games in sorted(by_day.items()):
+        timeline[day] = snapshot()
+        for game in games:
+            sides = game.get("t") or {}
+            if len(sides) != 2:
+                continue
+            teams = list(sides)
+            boxes = [opportunity.side_totals(sides[team]) for team in teams]
+            minutes = sum(box["min"] for box in boxes) / 10
+            pace = opportunity.possessions(*boxes) * 48 / minutes if minutes > 0 else None
+            for team, opponent in ((teams[0], teams[1]), (teams[1], teams[0])):
+                cell = totals[kova(team)]
+                if pace is not None:
+                    cell["pace"].append(pace)
+                side = sides[opponent]
+                labels = side.get("g") or {}
+                played = [row for row in side.get("p") or [] if row[context._I["min"]] > 0]
+                if any(not context.family(labels.get(str(row[0]))) for row in played):
+                    continue
+                for pos in ("G", "F", "C"):
+                    rows = [row for row in played if context.family(labels.get(str(row[0]))) == pos]
+                    if rows:
+                        stats = TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov")
+                        values = {stat: [context.stat_value(row, "to" if stat == "tov" else stat) for row in rows] for stat in stats}
+                        if all(value is not None for group in values.values() for value in group):
+                            cell["defense"][pos].append({stat: sum(group) for stat, group in values.items()})
+    return {"days": timeline, "current": snapshot()}
+
+
+def _similarity(own, season):
+    return kept(f"similarity:{season}", KEEP["league"], lambda: similarity_index(own))
+
+
 def build_league():
     from backend.sports.wnba import context, opportunity
     w = _wnba()
@@ -326,7 +376,7 @@ def build_league():
 
     return {"season": season, "builtAt": payload.get("builtAt"), "teamCount": len(by_team),
             "games": games, "injuries": injuries, "rest": rest, "teams": teams, "players": players,
-            "teamLeaders": team_leaders(own, players),
+            "teamLeaders": team_leaders(own, players), "similarityTeams": _similarity(own, season)["current"],
             "dvp": dvp, "teamRanks": ranks, "zoneDefense": {kova(team): {zone: value[:2] for zone, value in row.items()} for team, row in zones.items()},
             "leagueZones": league_zones, "leaguePace": (pace.get("league") or {}).get("poss"),
             "fetchedAt": now.isoformat()}
@@ -434,6 +484,16 @@ def build_player(player_id):
     season, own, payload = _season()
     notes = context.game_notes([own], player_id) if own.get("games") else {}
     games = _game_rows(player_id, season, notes)
+    index = _similarity(own, season)
+    stored = own.get("games") or {}
+    for game in games:
+        source = stored.get(game["id"])
+        if source and game["current"]:
+            day = str(source.get("date") or "")[:10]
+            before = index["days"].get(day, {})
+            ours, theirs = before.get(game["team"], {}), before.get(game["opp"], {})
+            game["pregame"] = {"pace": (ours["pace"] + theirs["pace"]) / 2 if ours.get("pace") is not None and theirs.get("pace") is not None else None,
+                               "defense": theirs.get("defense", {})}
     current = [game for game in games if game["current"] and game["type"] != "pre"]
     used = [game["usage"] for game in current if game.get("usage") is not None]
     usage = {"season": round(sum(used) / len(used), 1), "l5": round(sum(used[:5]) / len(used[:5]), 1)} if len(used) >= 3 else None
@@ -562,12 +622,12 @@ def build_trends():
 def answer(resource, query):
     arg = lambda name: (query.get(name) or [""])[0].strip()
     if resource == "league":
-        return 200, kept("league-upcoming-v2", KEEP["league"], build_league)
+        return 200, kept("league-similarity-v1", KEEP["league"], build_league)
     if resource == "player":
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
             return 400, {"error": "A player id is required."}
-        return 200, kept(f"player:{player_id}", KEEP["player"], lambda: build_player(player_id))
+        return 200, kept(f"player-similarity-v1:{player_id}", KEEP["player"], lambda: build_player(player_id))
     if resource == "starters":
         team = arg("team").upper()
         if not team.isalpha() or not 2 <= len(team) <= 4:

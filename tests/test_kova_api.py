@@ -34,6 +34,28 @@ class KovaTests(unittest.TestCase):
         self.assertEqual(self.kova.espn_code("WAS"), "WSH")
         self.assertEqual(self.kova.espn_code("ATL"), "ATL")
 
+    def test_similarity_uses_only_prior_dates_and_normalizes_overtime(self):
+        from backend.sports.wnba.league import FIELDS
+        def side(points=10, minutes=240, attempts=100):
+            values = {"pts": points, "min": minutes, "fga": attempts}
+            return {"p": [["1", True, *(values.get(field, 0) for field in FIELDS)]], "g": {"1": "G"}}
+        games = {str(day): {"date": f"2026-11-{day:02d}T20:00:00Z", "type": "reg",
+                           "t": {"AAA": side(), "BBB": side()}} for day in range(1, 6)}
+        games["6"] = {"date": "2026-11-06T20:00:00Z", "type": "reg",
+                      "t": {"AAA": side(100, 265, 100 * 53 / 48), "BBB": side(100, 265, 100 * 53 / 48)}}
+        index = self.kova.similarity_index({"games": games})
+        self.assertIsNone(index["days"]["2026-11-05"]["AAA"]["pace"])
+        self.assertEqual(index["days"]["2026-11-06"]["AAA"]["defense"]["G"]["pts"], 10)
+        self.assertAlmostEqual(index["current"]["AAA"]["pace"], 100)
+        self.assertEqual(index["current"]["AAA"]["defense"]["G"]["pts"], 25)
+
+    def test_similarity_does_not_guess_missing_position_labels(self):
+        from backend.sports.wnba.league import FIELDS
+        values = {"min": 240, "fga": 100}
+        side = {"p": [["1", True, *(values.get(field, 0) for field in FIELDS)]]}
+        games = {str(day): {"date": f"2026-11-{day:02d}", "type": "reg", "t": {"A": side, "B": side}} for day in range(1, 7)}
+        self.assertEqual(self.kova.similarity_index({"games": games})["current"]["A"]["defense"], {})
+
     def test_schedule_includes_props_after_empty_tomorrow(self):
         from datetime import datetime, timedelta, timezone
         from backend.sports.wnba import matchup
