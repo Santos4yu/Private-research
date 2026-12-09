@@ -34,6 +34,19 @@ class KovaTests(unittest.TestCase):
         self.assertEqual(self.kova.espn_code("WAS"), "WSH")
         self.assertEqual(self.kova.espn_code("ATL"), "ATL")
 
+    def test_schedule_includes_props_after_empty_tomorrow(self):
+        from datetime import datetime, timedelta, timezone
+        from backend.sports.wnba import matchup
+        now = datetime(2026, 12, 9, 4, tzinfo=timezone.utc)
+        game = {"id": "next", "start": now + timedelta(hours=45),
+                "home": {"abbr": "CLE"}, "away": {"abbr": "MIA"}}
+        w = self.kova._wnba()
+        def day(date):
+            return [game] if date == "20261210" else []
+        with mock.patch.object(w, "_nba_day", side_effect=day), \
+                mock.patch.object(matchup, "matchup", return_value={}):
+            self.assertEqual(self.kova._tonight_games(now), [(game, {})])
+
     def test_team_leaders_keep_ties_and_count_only_current_team(self):
         from backend.sports.wnba.league import FIELDS
         def box(pid, pts, ast):
