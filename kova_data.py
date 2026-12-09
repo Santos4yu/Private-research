@@ -214,6 +214,34 @@ def _three_point_pct(by_team):
     return out
 
 
+def team_leaders(own, players):
+    """Current roster leaders by total points and assists in stored season games."""
+    from backend.sports.wnba.context import stat_value
+    roster = {p["id"]: p["team"] for p in players}
+    totals = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+    for game in (own.get("games") or {}).values():
+        for abbr, side in (game.get("t") or {}).items():
+            team = kova(abbr)
+            for row in side.get("p") or []:
+                pid = str(row[0])
+                if roster.get(pid) != team:
+                    continue
+                for stat in ("pts", "ast"):
+                    value = stat_value(row, stat)
+                    if value is not None:
+                        totals[team][stat][pid] += value
+    result = {}
+    for team, categories in totals.items():
+        leaders = defaultdict(list)
+        for stat, scores in categories.items():
+            best = max(scores.values())
+            for pid, score in scores.items():
+                if score == best and best > 0:
+                    leaders[pid].append(stat)
+        result[team] = dict(leaders)
+    return result
+
+
 def build_league():
     from backend.sports.wnba import context, opportunity
     w = _wnba()
@@ -298,6 +326,7 @@ def build_league():
 
     return {"season": season, "builtAt": payload.get("builtAt"), "teamCount": len(by_team),
             "games": games, "injuries": injuries, "rest": rest, "teams": teams, "players": players,
+            "teamLeaders": team_leaders(own, players),
             "dvp": dvp, "teamRanks": ranks, "zoneDefense": {kova(team): {zone: value[:2] for zone, value in row.items()} for team, row in zones.items()},
             "leagueZones": league_zones, "leaguePace": (pace.get("league") or {}).get("poss"),
             "fetchedAt": now.isoformat()}
