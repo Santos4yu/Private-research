@@ -1,5 +1,14 @@
 # Handoff for the next Claude session
 
+Dec 8: Kova similarity data. Chronological current-season index takes
+snapshots before each date, minimum five prior team games. Pace uses box
+possessions normalized to 48 minutes with both team minutes. Defense uses
+dated G/F/C labels, actual combo sums and per-position totals per game.
+Missing position labels exclude defense samples. Player games gain pregame
+pace and opponent defense; league gains similarityTeams current targets.
+Versioned response keys avoid older cached schemas. Nine Kova API tests
+pass, including no target-game leakage, overtime and missing positions.
+
 Dec 8: Upcoming matchup fix. PrizePicks lists Dec 10 games while Dec 9 has no NBA games. Kova only fetched two scoreboard dates / 36 hours, so those props lacked matchups. Now reads four dates and retains games within 72 hours. New league cache key avoids old stored responses. Regression covers an empty tomorrow. Review PR required.
 
 Dec 8 validation: build and six Kova API tests pass. Full Python suite ran 1,330 tests with two slip-reader OCR fallback failures. Data PR #51 remains draft with these failures disclosed. Explicit Opportunity.jsx import resolves Windows build selection. Frontend companion is Kova PR #3. Phone card selection checked at 390px using test leader assignments with real roster data. Live leader output awaits Render deployment.
