@@ -1,5 +1,11 @@
 # Handoff for the next Claude session
 
+Dec 8: Similarity snapshots include opponent paceRank (#1 fastest) and
+defenseRanks (#1 allows most), including actual combo totals. Frontend
+matches within five places of the upcoming opponent. Ties share ranks,
+minimum-five-game rule and historical date cutoff remain. Rank cache keys
+and league/player response versions rotated. Ten API tests and build pass.
+
 Dec 8: Kova similarity data. Chronological current-season index takes
 snapshots before each date, minimum five prior team games. Pace uses box
 possessions normalized to 48 minutes with both team minutes. Defense uses

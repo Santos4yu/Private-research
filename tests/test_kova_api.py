@@ -56,6 +56,18 @@ class KovaTests(unittest.TestCase):
         games = {str(day): {"date": f"2026-11-{day:02d}", "type": "reg", "t": {"A": side, "B": side}} for day in range(1, 7)}
         self.assertEqual(self.kova.similarity_index({"games": games})["current"]["A"]["defense"], {})
 
+    def test_similarity_ranks_allowance_most_first_and_preserves_ties(self):
+        from backend.sports.wnba.league import FIELDS
+        def side(points):
+            values = {"min": 240, "pts": points, "fga": 100}
+            return {"p": [["1", True, *(values.get(field, 0) for field in FIELDS)]], "g": {"1": "G"}}
+        games = {str(day): {"date": f"2026-11-{day:02d}", "type": 2, "t": {"A": side(10), "B": side(20)}} for day in range(1, 7)}
+        index = self.kova.similarity_index({"games": games})
+        self.assertEqual(index["current"]["A"]["defenseRanks"]["G"]["pts"], 1)
+        self.assertEqual(index["current"]["B"]["defenseRanks"]["G"]["pts"], 2)
+        self.assertEqual(index["current"]["A"]["paceRank"], index["current"]["B"]["paceRank"])
+        self.assertIsNone(index["days"]["2026-11-05"]["A"]["paceRank"])
+
     def test_schedule_includes_props_after_empty_tomorrow(self):
         from datetime import datetime, timedelta, timezone
         from backend.sports.wnba import matchup
