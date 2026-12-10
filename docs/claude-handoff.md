@@ -1,3 +1,15 @@
+Dec 9: Kova Trends coverage fix. Live feed had checked 18 of 168 players,
+missing Harden/Mitchell despite Research scores. Pending history jobs now
+continue in one shared executor across requests, using full-game logs
+without period/dunk enrichment. Partial results expire after 15 seconds
+instead of 15 minutes; complete results retain normal caching. Versioned
+trend cache key. Return every qualifying prop instead of a 60-row hit-rate
+cutoff, with complete/players/asked coverage. Score/model unchanged.
+13 Kova API tests and frontend build pass. Full unittest suite ran 1,291
+tests with 1 failure/17 errors: missing local numpy/tzdata and existing
+slip-reader/live-service failures. These are outside this change. Companion
+Kova frontend refreshes partial scans and shows coverage; both PRs deploy.
+
 # Handoff for the next Claude session
 
 Dec 8: Similarity snapshots include opponent paceRank (#1 fastest) and
