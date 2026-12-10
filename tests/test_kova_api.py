@@ -23,6 +23,21 @@ def row(player_id, market, line, modifier="standard", starts="2026-12-09T00:00:0
 
 
 class KovaTests(unittest.TestCase):
+    def test_recent_starter_windows_do_not_backfill_missing_games(self):
+        from backend.sports.wnba.nba_starter_slots import SLOTS
+
+        def game(points):
+            return {position: {"pts": points} for position in SLOTS}
+
+        results = {"A": [game(99)] * 6 + [game(10), None, game(20), None, game(30)],
+                   "B": [game(15)] * 11}
+        recent = self.kova._starter_windows(results, ("pts",), 2)
+        last_five = recent["A"]["l5"]
+        self.assertEqual(last_five["coverage"], 3)
+        self.assertEqual(last_five["defense"]["PG"]["pts"], 20)
+        self.assertEqual(last_five["defenseRanks"]["PG"]["pts"], 1)
+        self.assertEqual(recent["A"]["l10"]["coverage"], 8)
+
     @classmethod
     def setUpClass(cls):
         cls.kova = load()

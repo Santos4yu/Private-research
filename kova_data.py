@@ -248,11 +248,38 @@ def team_leaders(own, players):
 
 SLOTS = nba_starter_slots.SLOTS
 
+def _starter_windows(results, stats, rank_teams):
+    from backend.sports.wnba.context import _rank
+
+    windows = {}
+    for key, size, minimum in (("l10", 10, 3), ("l5", 5, 2)):
+        by_team = {}
+        for team, games in results.items():
+            sample = [game for game in games[-size:] if game]
+            if len(sample) >= minimum:
+                by_team[team] = {
+                    "coverage": len(sample), "defenseRanks": {},
+                    "defense": {pos: {stat: sum(game[pos][stat] for game in sample) / len(sample)
+                                      for stat in stats} for pos in SLOTS},
+                }
+        if len(by_team) != rank_teams:
+            continue
+        for pos in SLOTS:
+            for stat in stats:
+                ranks = _rank({team: row["defense"][pos][stat] for team, row in by_team.items()}, ascending=False)
+                for team, rank in ranks.items():
+                    by_team[team]["defenseRanks"].setdefault(pos, {})[stat] = rank
+        for team, row in by_team.items():
+            windows.setdefault(team, {})[key] = row
+    return windows
+
+
 def similarity_index(payload, starter_days=None):
     """Pregame season-to-date summaries, excluding every game on the target date."""
     from backend.sports.wnba import context, opportunity
     totals = defaultdict(lambda: {"pace": [], "defense": defaultdict(list)})
     timeline = {}
+    starter_results = defaultdict(list)
     players = payload.get("players") or {}
     stats = TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov")
 
@@ -283,7 +310,7 @@ def similarity_index(payload, starter_days=None):
         by_day[str(game.get("date") or "")[:10]].append(game)
     for day, games in sorted(by_day.items()):
         timeline[day] = snapshot()
-        for game in games:
+        for game in sorted(games, key=lambda game: game.get("date") or ""):
             sides = game.get("t") or {}
             if len(sides) != 2:
                 continue
@@ -301,6 +328,7 @@ def similarity_index(payload, starter_days=None):
                 played = [row for row in side.get("p") or [] if row[context._I["min"]] > 0]
                 known = all(context.family(labels.get(str(row[0]))) for row in played)
                 assignments = starters.get(opponent, {})
+                starter_result = {}
                 for pos in ("G", "F", "C") + SLOTS:
                     if pos in SLOTS:
                         rows = [assignments[pos]] if assignments else []
@@ -311,8 +339,15 @@ def similarity_index(payload, starter_days=None):
                     if rows:
                         values = {stat: [context.stat_value(row, "to" if stat == "tov" else stat) for row in rows] for stat in stats}
                         if all(value is not None for group in values.values() for value in group):
-                            cell["defense"][pos].append({stat: sum(group) for stat, group in values.items()})
-    return {"days": timeline, "current": snapshot()}
+                            record = {stat: sum(group) for stat, group in values.items()}
+                            cell["defense"][pos].append(record)
+                            if pos in SLOTS:
+                                starter_result[pos] = record
+                starter_results[kova(team)].append(starter_result if len(starter_result) == len(SLOTS) else None)
+    current = snapshot()
+    for team, windows in _starter_windows(starter_results, stats, 30).items():
+        current[team]["starterWindows"] = windows
+    return {"days": timeline, "current": current}
 
 
 def _similarity(own, season):
@@ -331,7 +366,7 @@ def _similarity(own, season):
             days.update(pool.map(fetch, sorted(needed)))
         return similarity_index(own, days)
 
-    return kept(f"similarity-confirmed-starters-v1:{season}", KEEP["league"], build)
+    return kept(f"similarity-starter-windows-v1:{season}", KEEP["league"], build)
 
 
 def listed_positions(players, season, now):
@@ -726,7 +761,7 @@ def build_depth(team):
 def answer(resource, query):
     arg = lambda name: (query.get(name) or [""])[0].strip()
     if resource == "league":
-        return 200, kept("league-confirmed-starters-v1", KEEP["league"], build_league)
+        return 200, kept("league-starter-windows-v1", KEEP["league"], build_league)
     if resource == "player":
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
