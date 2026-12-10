@@ -47,7 +47,6 @@ MARKETS = {"player_points": "pts", "player_rebounds": "reb", "player_assists": "
 # Trends: the stats listed, and how many of his last 10 a line must clear.
 TREND_STATS = ("pts", "reb", "ast", "tpm", "pra")
 TREND_MIN_HITS = 6
-TREND_ROWS = 60
 POSITION = {"PG": "G", "SG": "G", "G": "G", "SF": "F", "PF": "F", "F": "F", "C": "C"}
 POSITION_NAME = {"G": "Guard", "F": "Forward", "C": "Center"}
 
@@ -82,23 +81,27 @@ def _wnba():
 
 # ---------------------------------------------------------------- keeping
 
+def _cache_seconds(name, value, seconds):
+    return min(seconds, 15) if name.startswith("trends") and value.get("complete") is False else seconds
+
+
 def kept(name, seconds, build):
     """build(), kept `seconds` in this server's memory and in KV. One build
     per name at a time; a second asker waits for it."""
     now = time.time()
     hit = _memory.get(name)
-    if hit and now - hit[0] < seconds:
+    if hit and now - hit[0] < _cache_seconds(name, hit[1], seconds):
         return hit[1]
     with _lock:
         gate = _building.setdefault(name, threading.Lock())
     with gate:
         hit = _memory.get(name)
-        if hit and time.time() - hit[0] < seconds:
+        if hit and time.time() - hit[0] < _cache_seconds(name, hit[1], seconds):
             return hit[1]
         try:
             raw = store.get(f"{PREFIX}:{name}")
             envelope = json.loads(raw) if raw else None
-            if envelope and time.time() - float(envelope.get("at", 0)) < seconds:
+            if envelope and time.time() - float(envelope.get("at", 0)) < _cache_seconds(name, envelope["value"], seconds):
                 _memory[name] = (float(envelope["at"]), envelope["value"])
                 return envelope["value"]
         except Exception:  # noqa: BLE001 -- storage down: build it
@@ -110,7 +113,7 @@ def kept(name, seconds, build):
                 _memory.pop(key, None)
         try:
             store.set(f"{PREFIX}:{name}", json.dumps({"at": time.time(), "value": value}, separators=(",", ":")),
-                      ex=seconds * 2)
+                      ex=_cache_seconds(name, value, seconds) * 2)
         except Exception:  # noqa: BLE001 -- kept in memory only
             pass
         return value
@@ -577,14 +580,51 @@ def build_starters(team):
 
 # ---------------------------------------------------------------- trends
 
-TREND_BUDGET = 25
+TREND_BUDGET = 8
+_trend_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="kova-trends")
+_trend_jobs = {}
+_trend_lock = threading.Lock()
+
+
+def _trend_history(w, player_id):
+    # Trends only needs full-game stats, not period/dunk enrichment.
+    games = {}
+    for season in w._nba_seasons():
+        for game in w._game_logs(player_id, season, "nba").get("rows", []):
+            games[str(game.get("gameId"))] = game
+    return sorted(games.values(), key=lambda game: game.get("date") or "")
+
+
+def _trend_histories(w, ids):
+    now = time.time()
+    with _trend_lock:
+        for player_id, (at, job) in list(_trend_jobs.items()):
+            if job.done() and (player_id not in ids or now - at >= KEEP["player"]):
+                del _trend_jobs[player_id]
+        for player_id in ids:
+            if player_id not in _trend_jobs:
+                _trend_jobs[player_id] = (now, _trend_pool.submit(_trend_history, w, player_id))
+        jobs = {player_id: _trend_jobs[player_id][1] for player_id in ids}
+    wait(list(jobs.values()), timeout=TREND_BUDGET)
+    histories = {}
+    for player_id, job in jobs.items():
+        if not job.done():
+            continue
+        try:
+            histories[player_id] = job.result()
+        except Exception:  # A failed player is retried, never treated as checked.
+            with _trend_lock:
+                if _trend_jobs.get(player_id, (None, None))[1] is job:
+                    del _trend_jobs[player_id]
+    return histories
+
 
 
 def build_trends():
     """Tonight's standard lines (points, rebounds, assists, threes, PRA)
     that his last 10 games cleared at least TREND_MIN_HITS times, best
-    first. Players whose games can't be read in time are left for the next
-    build (their logs are kept by then)."""
+    first. Pending histories keep running across requests; incomplete
+    scans refresh quickly instead of caching a partial list for 15 minutes."""
     w = _wnba()
     try:
         board = w._nba_board(include_history=False).get("rows") or []
@@ -593,21 +633,11 @@ def build_trends():
     wanted = [row for row in board if row.get("playerId") and (row.get("modifier") or "standard") == "standard"
               and MARKETS.get(row.get("marketKey")) in TREND_STATS and row.get("gameState") in (None, "pre")]
     ids = sorted({str(row["playerId"]) for row in wanted})
-    histories = {}
-    pool = ThreadPoolExecutor(max_workers=8)
-    try:
-        futures = {pool.submit(w._history, player_id, "nba"): player_id for player_id in ids}
-        done, _ = wait(futures, timeout=TREND_BUDGET)
-        for future in done:
-            try:
-                histories[futures[future]] = future.result()
-            except Exception:  # noqa: BLE001
-                continue
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    histories = _trend_histories(w, ids)
     rows = []
     for row in wanted:
         logs = [log for log in histories.get(str(row["playerId"])) or [] if log.get("seasonKind") != "preseason"]
+        logs = [log for log in logs if (log.get("minutes") or 0) > 0]
         values = [(log.get("values") or {}).get(row["marketKey"]) for log in logs]
         values = [value for value in values if value is not None][-10:]
         if len(values) < 10:
@@ -623,7 +653,7 @@ def build_trends():
         rows.append({"id": str(row["playerId"]), "stat": MARKETS[row["marketKey"]], "line": row["line"],
                      "hits": [1 if hit else 0 for hit in hits], "streak": streak, "league": "NBA"})
     rows.sort(key=lambda item: (-sum(item["hits"]), -item["streak"]))
-    return {"rows": rows[:TREND_ROWS], "players": len(histories), "asked": len(ids),
+    return {"rows": rows, "players": len(histories), "asked": len(ids), "complete": len(histories) == len(ids),
             "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
@@ -644,7 +674,7 @@ def answer(resource, query):
             return 400, {"error": "A team is required."}
         return 200, kept(f"starters:{team}", KEEP["starters"], lambda: build_starters(team))
     if resource == "trends":
-        return 200, kept("trends", KEEP["trends"], build_trends)
+        return 200, kept("trends-v3", KEEP["trends"], build_trends)
     return 404, {"error": "Unknown resource."}
 
 

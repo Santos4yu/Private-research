@@ -122,10 +122,10 @@ class KovaTests(unittest.TestCase):
         w = self.kova._wnba()
         board = {"rows": [row("1", "player_points", 20.5), row("2", "player_points", 20.5),
                           row("1", "player_points", 18.5, "goblin")]}
-        logs = lambda scores: [{"seasonKind": "regular", "values": {"player_points": score}} for score in scores]
+        logs = lambda scores: [{"minutes": 30, "seasonKind": "regular", "values": {"player_points": score}} for score in scores]
         histories = {"1": logs([10, 22, 25, 30, 18, 24, 26, 21, 23, 27, 28]), "2": logs([10] * 12)}
         with mock.patch.object(w, "_nba_board", return_value=board), \
-                mock.patch.object(w, "_history", side_effect=lambda player_id, league: histories[player_id]):
+                mock.patch.object(self.kova, "_trend_histories", return_value=histories):
             found = self.kova.build_trends()
         self.assertEqual(len(found["rows"]), 1)
         trend = found["rows"][0]
@@ -145,6 +145,48 @@ class KovaTests(unittest.TestCase):
         self.assertEqual(found["off"]["AAA"], [40.0, 1])
         self.assertEqual(found["def"]["AAA"], [30.0, 1])
         self.assertEqual(found["off"]["BBB"], [30.0, 2])
+
+    def test_trend_jobs_continue_after_request_budget(self):
+        import threading
+        gate = threading.Event()
+        module = load()
+        def history(w, player_id):
+            if player_id == "slow":
+                gate.wait(2)
+            return [{"gameId": player_id}]
+        try:
+            with mock.patch.object(module, "TREND_BUDGET", 0.01), mock.patch.object(module, "_trend_history", side_effect=history) as fetch:
+                first = module._trend_histories(None, ["fast", "slow"])
+                self.assertIn("fast", first)
+                self.assertNotIn("slow", first)
+                gate.set()
+                with mock.patch.object(module, "TREND_BUDGET", 1):
+                    second = module._trend_histories(None, ["fast", "slow"])
+                self.assertEqual(set(second), {"fast", "slow"})
+                self.assertEqual(fetch.call_count, 2)
+        finally:
+            gate.set()
+            module._trend_pool.shutdown(wait=True)
+
+    def test_trend_history_deduplicates_without_period_enrichment(self):
+        w = mock.Mock()
+        w._nba_seasons.return_value = [2026, 2027]
+        w._game_logs.side_effect = [{"rows": [{"gameId":"1", "date":"2026-01-01"}]},
+                                    {"rows": [{"gameId":"1", "date":"2026-01-01"}, {"gameId":"2", "date":"2026-12-01"}]}]
+        self.assertEqual(len(self.kova._trend_history(w, "3992")), 2)
+        w._history.assert_not_called()
+
+    def test_partial_trends_expire_quickly_and_all_qualifiers_are_returned(self):
+        module = load()
+        self.assertEqual(module._cache_seconds("trends-v3", {"complete":False},900),15)
+        self.assertEqual(module._cache_seconds("trends-v3", {"complete":True},900),900)
+        board = {"rows": [row(str(i), "player_points",20.5) for i in range(70)]}
+        histories = {str(i):[{"minutes":30,"seasonKind":"regular","values":{"player_points":25}} for _ in range(10)] for i in range(70)}
+        with mock.patch.object(module,"_wnba") as factory, mock.patch.object(module,"_trend_histories",return_value=histories):
+            factory.return_value._nba_board.return_value=board
+            result=module.build_trends()
+        self.assertTrue(result["complete"])
+        self.assertEqual(len(result["rows"]),70)
 
     def test_unknown_and_bad_requests(self):
         self.assertEqual(self.kova.answer("nope", {})[0], 404)
