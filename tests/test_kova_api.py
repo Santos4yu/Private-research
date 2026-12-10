@@ -188,6 +188,22 @@ class KovaTests(unittest.TestCase):
         self.assertTrue(result["complete"])
         self.assertEqual(len(result["rows"]),70)
 
+    def test_depth_keeps_espn_slot_order_and_names(self):
+        from backend.sports.wnba import depth
+        payload = {"depthchart": [{"positions": {slot: {"position":{"abbreviation":slot.upper()}, "athletes":[{"id":"2","displayName":"Listed first","rank":1},{"id":"1","displayName":"Backup","rank":2}]} for slot in depth.SLOTS}}]}
+        with mock.patch.object(depth,"_get",return_value=(payload,"ok")) as fetch:
+            result=self.kova.build_depth("GSW")
+        self.assertEqual(list(result["positions"]),["PG","SG","SF","PF","C"])
+        self.assertEqual(result["positions"]["PG"],[{"id":"2","name":"Listed first"},{"id":"1","name":"Backup"}])
+        self.assertEqual(result["source"],"ESPN")
+        self.assertIn("teams/gs/depthcharts",fetch.call_args.args[0])
+
+    def test_depth_rejects_unknown_teams_and_does_not_invent_missing_chart(self):
+        from backend.sports.wnba import depth
+        self.assertEqual(self.kova.answer("depth",{"team":["BAD"]})[0],400)
+        with mock.patch.object(depth,"_get",return_value=({},"failed")):
+            with self.assertRaises(ValueError): self.kova.build_depth("ORL")
+
     def test_unknown_and_bad_requests(self):
         self.assertEqual(self.kova.answer("nope", {})[0], 404)
         self.assertEqual(self.kova.answer("player", {"id": ["abc"]})[0], 400)

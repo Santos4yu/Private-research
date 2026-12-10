@@ -1,3 +1,13 @@
+Dec 9: Kova depth-chart endpoint. Added resource=depth&team=NBA_ABBR,
+using the existing ESPN depth parser against its current public site feed.
+Preserves all five positions and ESPN depth order/names; validates NBA
+team codes, maps Kova aliases, caches 15 minutes. Missing/invalid charts
+fail honestly instead of inferring starters. Returns source/fetchedAt.
+15 Kova API tests and 13 existing depth tests pass; npm build passes.
+Public CLE/MIA fetches and frontend preview with those real responses
+verified team tabs, five slots, highlighting, scrolling and opening a
+player. Companion frontend labels ESPN listed depth, not confirmed starters.
+
 Dec 9: Kova Trends coverage fix. Live feed had checked 18 of 168 players,
 missing Harden/Mitchell despite Research scores. Pending history jobs now
 continue in one shared executor across requests, using full-game logs

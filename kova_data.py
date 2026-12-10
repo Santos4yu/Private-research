@@ -657,6 +657,22 @@ def build_trends():
             "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
+# ---------------------------------------------------------------- current depth charts
+
+def build_depth(team):
+    from backend.sports.wnba import depth
+    payload, status = depth._get(depth.SITE.format(team=espn_code(team).lower()))
+    parsed = depth.parse(payload)
+    chart = depth.valid_chart(depth.ids_of(parsed))
+    if not chart:
+        raise ValueError("ESPN depth chart unavailable")
+    positions = {}
+    for slot in depth.SLOTS:
+        names = {aid: name for _, aid, name in parsed[slot]}
+        positions[slot.upper()] = [{"id": aid, "name": names.get(aid) or None} for aid in chart[slot]]
+    return {"team": team, "positions": positions, "source": "ESPN", "fetchedAt": datetime.now(timezone.utc).isoformat()}
+
+
 # ---------------------------------------------------------------- handler
 
 def answer(resource, query):
@@ -673,6 +689,11 @@ def answer(resource, query):
         if not team.isalpha() or not 2 <= len(team) <= 4:
             return 400, {"error": "A team is required."}
         return 200, kept(f"starters:{team}", KEEP["starters"], lambda: build_starters(team))
+    if resource == "depth":
+        team = arg("team").upper()
+        if team not in {"ATL", "BOS", "BKN", "CHA", "CHI", "CLE", "DAL", "DEN", "DET", "GSW", "HOU", "IND", "LAC", "LAL", "MEM", "MIA", "MIL", "MIN", "NOP", "NYK", "OKC", "ORL", "PHI", "PHX", "POR", "SAC", "SAS", "TOR", "UTA", "WAS"}:
+            return 400, {"error": "A valid NBA team is required."}
+        return 200, kept(f"depth-v1:{team}", 15 * 60, lambda: build_depth(team))
     if resource == "trends":
         return 200, kept("trends-v3", KEEP["trends"], build_trends)
     return 404, {"error": "Unknown resource."}
