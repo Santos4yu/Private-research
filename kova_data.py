@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from v2.board import store  # noqa: E402
+from backend.sports.wnba import nba_starter_slots  # noqa: E402
 
 # ESPN's short team codes -> Kova's.
 TO_KOVA = {"GS": "GSW", "NY": "NYK", "SA": "SAS", "NO": "NOP", "UTAH": "UTA", "WSH": "WAS"}
@@ -245,14 +246,15 @@ def team_leaders(own, players):
     return result
 
 
-SLOTS = ("PG", "SG", "SF", "PF", "DC")
+SLOTS = nba_starter_slots.SLOTS
 
-def similarity_index(payload, depth_index=None):
+def similarity_index(payload, starter_days=None):
     """Pregame season-to-date summaries, excluding every game on the target date."""
     from backend.sports.wnba import context, opportunity
     totals = defaultdict(lambda: {"pace": [], "defense": defaultdict(list)})
     timeline = {}
-    placed = context.place_games(payload, depth_index) if depth_index else {}
+    players = payload.get("players") or {}
+    stats = TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov")
 
     def snapshot():
         summary = {team: {"pace": sum(cell["pace"]) / len(cell["pace"]) if len(cell["pace"]) >= 5 else None,
@@ -266,7 +268,7 @@ def similarity_index(payload, depth_index=None):
         for pos in ("G", "F", "C") + SLOTS:
             for stat in TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov"):
                 ranks = context._rank({team: row["defense"].get(pos, {}).get(stat) for team, row in summary.items()}, ascending=False)
-                if pos in SLOTS and len(ranks) < 25:
+                if pos in SLOTS and len(ranks) != 30:
                     continue
                 for team, rank in ranks.items():
                     summary[team]["defenseRanks"].setdefault(pos, {})[stat] = rank
@@ -285,6 +287,7 @@ def similarity_index(payload, depth_index=None):
             sides = game.get("t") or {}
             if len(sides) != 2:
                 continue
+            starters = nba_starter_slots.match(game, players, starter_days, kova) if starter_days else {}
             teams = list(sides)
             boxes = [opportunity.side_totals(sides[team]) for team in teams]
             minutes = sum(box["min"] for box in boxes) / 10
@@ -297,18 +300,15 @@ def similarity_index(payload, depth_index=None):
                 labels = side.get("g") or {}
                 played = [row for row in side.get("p") or [] if row[context._I["min"]] > 0]
                 known = all(context.family(labels.get(str(row[0]))) for row in played)
-                assignments = placed.get((str(game.get("id")), opponent), {})
+                assignments = starters.get(opponent, {})
                 for pos in ("G", "F", "C") + SLOTS:
                     if pos in SLOTS:
-                        if not assignments or any(context._unsure(assignments.get(str(row[0])), pos) for row in played):
-                            continue
-                        rows = [row for row in played if assignments[str(row[0])][0] == pos]
+                        rows = [assignments[pos]] if assignments else []
                     else:
                         if not known:
                             continue
                         rows = [row for row in played if context.family(labels.get(str(row[0]))) == pos]
                     if rows:
-                        stats = TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov")
                         values = {stat: [context.stat_value(row, "to" if stat == "tov" else stat) for row in rows] for stat in stats}
                         if all(value is not None for group in values.values() for value in group):
                             cell["defense"][pos].append({stat: sum(group) for stat, group in values.items()})
@@ -316,8 +316,22 @@ def similarity_index(payload, depth_index=None):
 
 
 def _similarity(own, season):
-    from backend.sports.wnba import depth
-    return kept(f"similarity-slots-v1:{season}", KEEP["league"], lambda: similarity_index(own, depth.index_for(season)))
+    def build():
+        days = nba_starter_slots.archived_days(season)
+        needed = {day for game in (own.get("games") or {}).values()
+                  for day in nba_starter_slots.dates_for(game)} - days.keys()
+
+        def fetch(day):
+            try:
+                return day, kept(f"nba-starters:{day}", 6 * 3600, lambda: nba_starter_slots.fetch_day(day))
+            except (OSError, ValueError):
+                return day, []
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            days.update(pool.map(fetch, sorted(needed)))
+        return similarity_index(own, days)
+
+    return kept(f"similarity-confirmed-starters-v1:{season}", KEEP["league"], build)
 
 
 def listed_positions(players, season, now):
@@ -422,7 +436,8 @@ def build_league():
 
     return {"season": season, "builtAt": payload.get("builtAt"), "teamCount": len(by_team),
             "games": games, "injuries": injuries, "rest": rest, "teams": teams, "players": players,
-            "listedPositions": listed_positions(players, season, now), "teamLeaders": team_leaders(own, players), "similarityTeams": _similarity(own, season)["current"],
+            "listedPositions": listed_positions(players, season, now), "teamLeaders": team_leaders(own, players),
+            "similarityTeams": _similarity(own, season)["current"], "defensePositionSource": "nba-confirmed-starters",
             "dvp": dvp, "teamRanks": ranks, "zoneDefense": {kova(team): {zone: value[:2] for zone, value in row.items()} for team, row in zones.items()},
             "leagueZones": league_zones, "leaguePace": (pace.get("league") or {}).get("poss"),
             "fetchedAt": now.isoformat()}
@@ -711,12 +726,12 @@ def build_depth(team):
 def answer(resource, query):
     arg = lambda name: (query.get(name) or [""])[0].strip()
     if resource == "league":
-        return 200, kept("league-slots-v1", KEEP["league"], build_league)
+        return 200, kept("league-confirmed-starters-v1", KEEP["league"], build_league)
     if resource == "player":
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
             return 400, {"error": "A player id is required."}
-        return 200, kept(f"player-slots-v1:{player_id}", KEEP["player"], lambda: build_player(player_id))
+        return 200, kept(f"player-confirmed-starters-v1:{player_id}", KEEP["player"], lambda: build_player(player_id))
     if resource == "starters":
         team = arg("team").upper()
         if not team.isalpha() or not 2 <= len(team) <= 4:
