@@ -1,3 +1,5 @@
+Dec 9: Kova's exact-position defense uses NBA.com confirmed starting slots matched to all ten ESPN box-score starters. Counts and averages are per opposing starter by opening position. The committed 2027 archive is a backfill from the official NBA daily lineup feed. Later dates refresh via the same feed. The audit matched 324 of 342 season games and ranked all 30 teams in all five slots. Exact ranks require 10 games per team across all 30 teams. Historical comparisons use pregame defense snapshots.
+
 Dec 9: Five-position Kova defense uses dated ESPN assignments and completed box scores. Ambiguous games are excluded per slot, ranks require ten covered games and 25 teams, and historical snapshots exclude the target day.
 
 Dec 9: Kova depth-chart endpoint. Added resource=depth&team=NBA_ABBR,
