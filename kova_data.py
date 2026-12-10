@@ -245,26 +245,33 @@ def team_leaders(own, players):
     return result
 
 
-def similarity_index(payload):
+SLOTS = ("PG", "SG", "SF", "PF", "DC")
+
+def similarity_index(payload, depth_index=None):
     """Pregame season-to-date summaries, excluding every game on the target date."""
     from backend.sports.wnba import context, opportunity
     totals = defaultdict(lambda: {"pace": [], "defense": defaultdict(list)})
     timeline = {}
+    placed = context.place_games(payload, depth_index) if depth_index else {}
 
     def snapshot():
         summary = {team: {"pace": sum(cell["pace"]) / len(cell["pace"]) if len(cell["pace"]) >= 5 else None,
                        "defense": {pos: {stat: sum(row[stat] for row in rows) / len(rows) for stat in TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov")}
-                                   for pos, rows in cell["defense"].items() if len(rows) >= 5}}
+                                   for pos, rows in cell["defense"].items() if len(rows) >= (10 if pos in SLOTS else 5)}}
                 for team, cell in totals.items()}
         pace_ranks = context._rank({team: row["pace"] for team, row in summary.items()}, ascending=False)
         for team, row in summary.items():
             row["paceRank"] = pace_ranks.get(team)
             row["defenseRanks"] = {}
-        for pos in ("G", "F", "C"):
+        for pos in ("G", "F", "C") + SLOTS:
             for stat in TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov"):
                 ranks = context._rank({team: row["defense"].get(pos, {}).get(stat) for team, row in summary.items()}, ascending=False)
+                if pos in SLOTS and len(ranks) < 25:
+                    continue
                 for team, rank in ranks.items():
                     summary[team]["defenseRanks"].setdefault(pos, {})[stat] = rank
+        for team, row in summary.items():
+            row["coverage"] = {pos: len(rows) for pos, rows in totals[team]["defense"].items() if pos in SLOTS}
         return summary
 
     by_day = defaultdict(list)
@@ -289,10 +296,17 @@ def similarity_index(payload):
                 side = sides[opponent]
                 labels = side.get("g") or {}
                 played = [row for row in side.get("p") or [] if row[context._I["min"]] > 0]
-                if any(not context.family(labels.get(str(row[0]))) for row in played):
-                    continue
-                for pos in ("G", "F", "C"):
-                    rows = [row for row in played if context.family(labels.get(str(row[0]))) == pos]
+                known = all(context.family(labels.get(str(row[0]))) for row in played)
+                assignments = placed.get((str(game.get("id")), opponent), {})
+                for pos in ("G", "F", "C") + SLOTS:
+                    if pos in SLOTS:
+                        if not assignments or any(context._unsure(assignments.get(str(row[0])), pos) for row in played):
+                            continue
+                        rows = [row for row in played if assignments[str(row[0])][0] == pos]
+                    else:
+                        if not known:
+                            continue
+                        rows = [row for row in played if context.family(labels.get(str(row[0]))) == pos]
                     if rows:
                         stats = TREND_STATS + ("pr", "pa", "ra", "stl", "blk", "tov")
                         values = {stat: [context.stat_value(row, "to" if stat == "tov" else stat) for row in rows] for stat in stats}
@@ -302,7 +316,26 @@ def similarity_index(payload):
 
 
 def _similarity(own, season):
-    return kept(f"similarity-ranks:{season}", KEEP["league"], lambda: similarity_index(own))
+    from backend.sports.wnba import depth
+    return kept(f"similarity-slots-v1:{season}", KEEP["league"], lambda: similarity_index(own, depth.index_for(season)))
+
+
+def listed_positions(players, season, now):
+    from backend.sports.wnba import depth
+    index = depth.index_for(season)
+    if not index:
+        return {}
+    groups = defaultdict(dict)
+    for player in players:
+        groups[espn_code(player["team"])][str(player["id"])] = player.get("pos")
+    result = {}
+    for team, labels in groups.items():
+        spots, _ = index.spots(team, depth.minute_of(now) + depth.TIP_MARGIN_MINUTES + 1, labels)
+        for pid in labels:
+            slot = spots.get(pid, (None,))[0]
+            if slot:
+                result[pid] = "DC" if slot == "c" else slot.upper()
+    return result
 
 
 def build_league():
@@ -389,7 +422,7 @@ def build_league():
 
     return {"season": season, "builtAt": payload.get("builtAt"), "teamCount": len(by_team),
             "games": games, "injuries": injuries, "rest": rest, "teams": teams, "players": players,
-            "teamLeaders": team_leaders(own, players), "similarityTeams": _similarity(own, season)["current"],
+            "listedPositions": listed_positions(players, season, now), "teamLeaders": team_leaders(own, players), "similarityTeams": _similarity(own, season)["current"],
             "dvp": dvp, "teamRanks": ranks, "zoneDefense": {kova(team): {zone: value[:2] for zone, value in row.items()} for team, row in zones.items()},
             "leagueZones": league_zones, "leaguePace": (pace.get("league") or {}).get("poss"),
             "fetchedAt": now.isoformat()}
@@ -678,12 +711,12 @@ def build_depth(team):
 def answer(resource, query):
     arg = lambda name: (query.get(name) or [""])[0].strip()
     if resource == "league":
-        return 200, kept("league-similarity-v2", KEEP["league"], build_league)
+        return 200, kept("league-slots-v1", KEEP["league"], build_league)
     if resource == "player":
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
             return 400, {"error": "A player id is required."}
-        return 200, kept(f"player-similarity-v2:{player_id}", KEEP["player"], lambda: build_player(player_id))
+        return 200, kept(f"player-slots-v1:{player_id}", KEEP["player"], lambda: build_player(player_id))
     if resource == "starters":
         team = arg("team").upper()
         if not team.isalpha() or not 2 <= len(team) <= 4:

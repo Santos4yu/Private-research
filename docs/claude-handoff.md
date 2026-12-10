@@ -1,3 +1,5 @@
+Dec 9: Five-position Kova defense uses dated ESPN assignments and completed box scores. Ambiguous games are excluded per slot, ranks require ten covered games and 25 teams, and historical snapshots exclude the target day.
+
 Dec 9: Kova depth-chart endpoint. Added resource=depth&team=NBA_ABBR,
 using the existing ESPN depth parser against its current public site feed.
 Preserves all five positions and ESPN depth order/names; validates NBA
