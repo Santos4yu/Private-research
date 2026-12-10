@@ -137,9 +137,12 @@ class KovaTests(unittest.TestCase):
         w = self.kova._wnba()
         board = {"rows": [row("1", "player_points", 20.5), row("2", "player_points", 20.5),
                           row("1", "player_points", 18.5, "goblin")]}
-        logs = lambda scores: [{"minutes": 30, "seasonKind": "regular", "values": {"player_points": score}} for score in scores]
+        logs = lambda scores: [{"gameId": str(i), "date": f"2026-11-{i + 1:02d}", "season": 2027, "box": {"min": 30, "pts": score},
+                              "minutes": 30, "seasonKind": "regular", "values": {"player_points": score}}
+                              for i, score in enumerate(scores)]
         histories = {"1": logs([10, 22, 25, 30, 18, 24, 26, 21, 23, 27, 28]), "2": logs([10] * 12)}
         with mock.patch.object(w, "_nba_board", return_value=board), \
+                mock.patch.object(self.kova, "_stored_trend_inputs", return_value=(2027, {}, {}, {})), \
                 mock.patch.object(self.kova, "_trend_histories", return_value=histories):
             found = self.kova.build_trends()
         self.assertEqual(len(found["rows"]), 1)
@@ -148,6 +151,7 @@ class KovaTests(unittest.TestCase):
         # Newest first: 28, 27, 23, 21 over, then 26, 24 over, 18 under...
         self.assertEqual(trend["hits"], [1, 1, 1, 1, 1, 1, 0, 1, 1, 1])
         self.assertEqual(trend["streak"], 6)
+        self.assertEqual(found["profiles"]["1"]["games"][0]["pts"], 28)
 
     def test_three_point_pct_counts_each_attempt_once(self):
         from backend.sports.wnba.league import FIELDS
@@ -196,12 +200,18 @@ class KovaTests(unittest.TestCase):
         self.assertEqual(module._cache_seconds("trends-v3", {"complete":False},900),15)
         self.assertEqual(module._cache_seconds("trends-v3", {"complete":True},900),900)
         board = {"rows": [row(str(i), "player_points",20.5) for i in range(70)]}
-        histories = {str(i):[{"minutes":30,"seasonKind":"regular","values":{"player_points":25}} for _ in range(10)] for i in range(70)}
-        with mock.patch.object(module,"_wnba") as factory, mock.patch.object(module,"_trend_histories",return_value=histories):
+        histories = {str(i): [{"gameId": str(j), "date": f"2026-11-{j + 1:02d}", "season": 2027, "minutes": 30,
+                               "box": {"min": 30, "pts": 25}, "seasonKind": "regular", "values": {"player_points": 25}}
+                              for j in range(10)] for i in range(70)}
+        with mock.patch.object(module,"_wnba") as factory, \
+                mock.patch.object(module, "_stored_trend_inputs", return_value=(2027, {}, histories, {})), \
+                mock.patch.object(module,"_trend_histories") as fallback:
             factory.return_value._nba_board.return_value=board
             result=module.build_trends()
         self.assertTrue(result["complete"])
         self.assertEqual(len(result["rows"]),70)
+        self.assertEqual(len(result["profiles"]),70)
+        fallback.assert_not_called()
 
     def test_depth_keeps_espn_slot_order_and_names(self):
         from backend.sports.wnba import depth

@@ -488,10 +488,12 @@ def _score(text):
         return None
 
 
-def _game_rows(player_id, season, notes):
+def _game_rows(player_id, season, notes, raw_rows=None):
     """His games, newest first, in Kova's shape."""
     w = _wnba()
-    rows = [row for row in w._nba_gamelog(player_id).get("rows", []) if (row.get("minutes") or 0) > 0]
+    if raw_rows is None:
+        raw_rows = _trend_history(w, player_id)
+    rows = [row for row in raw_rows if (row.get("minutes") or 0) > 0]
     rows.sort(key=lambda row: row.get("date") or "")
     out, previous = [], None
     for row in rows:
@@ -702,6 +704,40 @@ def _trend_histories(w, ids):
     return histories
 
 
+def _stored_trend_inputs(ids):
+    """Index completed ESPN box scores once for the slate."""
+    from backend.sports.wnba import context, league
+
+    season = league.current_season(league="nba")
+    own = league.stored(season, "nba") or {}
+    histories = defaultdict(list)
+    shots = defaultdict(lambda: defaultdict(lambda: [0, 0]))
+    wanted = set(ids)
+    for game in (own.get("games") or {}).values():
+        sides = game.get("t") or {}
+        if len(sides) != 2:
+            continue
+        for team, side in sides.items():
+            opponent = next(code for code in sides if code != team)
+            for row in side.get("p") or []:
+                pid = str(row[0])
+                if pid not in wanted or not row[2]:
+                    continue
+                box = dict(zip(league.FIELDS, row[2:]))
+                values = {market: context.stat_value(row, stat) for market, stat in MARKETS.items() if stat in TREND_STATS}
+                histories[pid].append({"gameId": game["id"], "date": game["date"], "season": season,
+                                       "seasonKind": {1: "preseason", 3: "postseason"}.get(game.get("type"), "regular"),
+                                       "opponent": opponent, "team": team, "minutes": box["min"], "box": box, "values": values})
+            for pid, index, made, attempts in side.get("z") or []:
+                if pid in wanted:
+                    cell = shots[pid][league.ZONES[index]]
+                    cell[0] += made
+                    cell[1] += attempts
+    ready = {pid: sorted(games, key=lambda game: game["date"]) for pid, games in histories.items()
+             if len([game for game in games if game["seasonKind"] != "preseason"]) >= 10}
+    return season, own, ready, shots
+
+
 
 def build_trends():
     """Tonight's standard lines (points, rebounds, assists, threes, PRA)
@@ -716,7 +752,10 @@ def build_trends():
     wanted = [row for row in board if row.get("playerId") and (row.get("modifier") or "standard") == "standard"
               and MARKETS.get(row.get("marketKey")) in TREND_STATS and row.get("gameState") in (None, "pre")]
     ids = sorted({str(row["playerId"]) for row in wanted})
-    histories = _trend_histories(w, ids)
+    season, own, histories, shots = _stored_trend_inputs(ids) if ids else (None, {}, {}, {})
+    missing = [pid for pid in ids if pid not in histories]
+    if missing:
+        histories.update(_trend_histories(w, missing))
     rows = []
     for row in wanted:
         logs = [log for log in histories.get(str(row["playerId"])) or [] if log.get("seasonKind") != "preseason"]
@@ -734,9 +773,20 @@ def build_trends():
                 break
             streak += 1
         rows.append({"id": str(row["playerId"]), "stat": MARKETS[row["marketKey"]], "line": row["line"],
-                     "hits": [1 if hit else 0 for hit in hits], "streak": streak, "league": "NBA"})
+                     "hits": [1 if hit else 0 for hit in hits], "streak": streak, "league": "NBA", "startsAt": row.get("startsAt")})
     rows.sort(key=lambda item: (-sum(item["hits"]), -item["streak"]))
-    return {"rows": rows, "players": len(histories), "asked": len(ids), "complete": len(histories) == len(ids),
+    from backend.sports.wnba.context import game_notes_many
+    selected = {row["id"] for row in rows}
+    notes = game_notes_many([own], selected) if selected else {}
+    profiles = {}
+    for pid in selected:
+        games = _game_rows(pid, season, notes[pid], raw_rows=histories[pid])
+        used = [game["usage"] for game in games if game["current"] and game["type"] != "pre" and game["usage"] is not None]
+        usage = {"season": round(sum(used) / len(used), 1), "l5": round(sum(used[:5]) / len(used[:5]), 1)} if len(used) >= 3 else None
+        fields = ("id", "date", "opp", "current", "type", "min", "pts", "reb", "ast", "tpm", "without")
+        profiles[pid] = {"games": [{key: g[key] for key in fields} for g in games if g["type"] != "pre"],
+                         "shots": shots.get(pid), "usage": usage}
+    return {"rows": rows, "profiles": profiles, "players": len(histories), "asked": len(ids), "complete": len(histories) == len(ids),
             "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
@@ -766,7 +816,7 @@ def answer(resource, query):
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
             return 400, {"error": "A player id is required."}
-        return 200, kept(f"player-confirmed-starters-v1:{player_id}", KEEP["player"], lambda: build_player(player_id))
+        return 200, kept(f"player-full-games-v2:{player_id}", KEEP["player"], lambda: build_player(player_id))
     if resource == "starters":
         team = arg("team").upper()
         if not team.isalpha() or not 2 <= len(team) <= 4:
@@ -778,7 +828,7 @@ def answer(resource, query):
             return 400, {"error": "A valid NBA team is required."}
         return 200, kept(f"depth-v1:{team}", 15 * 60, lambda: build_depth(team))
     if resource == "trends":
-        return 200, kept("trends-v3", KEEP["trends"], build_trends)
+        return 200, kept("trends-profiles-v1", 120, build_trends)
     return 404, {"error": "Unknown resource."}
 
 

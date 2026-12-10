@@ -836,7 +836,11 @@ def game_notes(payloads: list, player_id: str) -> dict:
     scoring, most first, and whether they usually start) and the same for
     the other side (`oppOut`), keyed by game id. `payloads` are stored
     seasons, oldest first; any may be missing."""
-    notes = {}
+    return game_notes_many(payloads, {player_id})[player_id]
+
+
+def game_notes_many(payloads: list, player_ids: set) -> dict:
+    notes = {pid: {} for pid in player_ids}
     for payload in payloads:
         if not payload:
             continue
@@ -885,12 +889,15 @@ def game_notes(payloads: list, player_id: str) -> dict:
         for game in games:
             sides = game.get("t") or {}
             for team, side in sides.items():
-                mine = next((row for row in side.get("p", []) if row[0] == player_id), None)
-                if not mine:
+                selected = [row for row in side.get("p", []) if row[0] in player_ids]
+                if not selected:
                     continue
                 other = next(((code, theirs) for code, theirs in sides.items() if code != team), (None, {}))
-                notes[str(game["id"])] = {"usage": usage_rate(mine, side["p"]), "started": bool(mine[1]),
-                                          "out": missing(team, side, game["date"]), "oppOut": missing(other[0], other[1], game["date"])}
+                absent = missing(team, side, game["date"])
+                opponent_absent = missing(other[0], other[1], game["date"])
+                for mine in selected:
+                    notes[mine[0]][str(game["id"])] = {"usage": usage_rate(mine, side["p"]), "started": bool(mine[1]),
+                                                      "out": absent, "oppOut": opponent_absent}
     return notes
 
 
