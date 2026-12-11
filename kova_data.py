@@ -350,23 +350,25 @@ def similarity_index(payload, starter_days=None):
     return {"days": timeline, "current": current}
 
 
-def _similarity(own, season):
-    def build():
-        days = nba_starter_slots.archived_days(season)
-        needed = {day for game in (own.get("games") or {}).values()
-                  for day in nba_starter_slots.dates_for(game)} - days.keys()
+def _confirmed_starter_days(games, season):
+    days = nba_starter_slots.archived_days(season)
+    needed = {day for game in games for day in nba_starter_slots.dates_for(game)} - days.keys()
 
-        def fetch(day):
-            try:
-                return day, kept(f"nba-starters:{day}", 6 * 3600, lambda: nba_starter_slots.fetch_day(day))
-            except (OSError, ValueError):
-                return day, []
+    def fetch(day):
+        try:
+            return day, kept(f"nba-starters:{day}", 6 * 3600, lambda: nba_starter_slots.fetch_day(day))
+        except (OSError, ValueError):
+            return day, []
 
+    if needed:
         with ThreadPoolExecutor(max_workers=8) as pool:
             days.update(pool.map(fetch, sorted(needed)))
-        return similarity_index(own, days)
+    return days
 
-    return kept(f"similarity-starter-windows-v1:{season}", KEEP["league"], build)
+
+def _similarity(own, season):
+    return kept(f"similarity-starter-windows-v1:{season}", KEEP["league"], lambda:
+                similarity_index(own, _confirmed_starter_days((own.get("games") or {}).values(), season)))
 
 
 def listed_positions(players, season, now):
@@ -639,14 +641,19 @@ def build_starters(team):
     from backend.sports.wnba import context
     from backend.sports.wnba.league import FIELDS
     index = {name: number + 2 for number, name in enumerate(FIELDS)}
-    _, own, _ = _season()
+    season, own, _ = _season()
     games = context.team_games(own).get(espn_code(team), []) if own.get("games") else []
     players = own.get("players") or {}
     days = {game["id"]: (datetime.fromisoformat(str(game["date"]).replace("Z", "+00:00")) - timedelta(hours=6)).date().isoformat()
             for game in games}
     lines = _archive(days.values())
-    out = {"G": [], "F": [], "C": []}
+    raw_games = own.get("games") or {}
+    starter_days = _confirmed_starter_days(
+        (raw_games.get(str(game["id"]), {}) for game in games), season)
+    out = {pos: [] for pos in ("G", "F", "C") + SLOTS}
     for game in reversed(games):
+        confirmed = nba_starter_slots.match(raw_games.get(str(game["id"]), {}), players, starter_days, kova)
+        slots = {str(row[0]): pos for pos, row in confirmed.get(game["opponent"], {}).items()}
         for row in game["opp"]["p"]:
             if not row[1] or not row[index["min"]]:
                 continue
@@ -655,11 +662,14 @@ def build_starters(team):
             if position not in out:
                 continue
             value = lambda key: row[index[key]] or 0
-            out[position].append({"date": days[game["id"]], "name": person[0], "espnId": row[0], "team": kova(game["opponent"]),
+            result = {"date": days[game["id"]], "name": person[0], "espnId": row[0], "team": kova(game["opponent"]),
                                   "atTeam": bool(game["home"]), "started": True, "min": value("min"),
                                   "pts": value("pts"), "reb": value("reb"), "ast": value("ast"), "tpm": value("tpm"),
                                   "stl": value("stl"), "blk": value("blk"), "tov": value("to"),
-                                  "lines": lines.get(days[game["id"]], {}).get(line_moves.norm(person[0])) or None})
+                      "lines": lines.get(days[game["id"]], {}).get(line_moves.norm(person[0])) or None}
+            out[position].append(result)
+            if slot := slots.get(str(row[0])):
+                out[slot].append(result)
     return {"team": team, "positions": out, "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
@@ -821,7 +831,7 @@ def answer(resource, query):
         team = arg("team").upper()
         if not team.isalpha() or not 2 <= len(team) <= 4:
             return 400, {"error": "A team is required."}
-        return 200, kept(f"starters:{team}", KEEP["starters"], lambda: build_starters(team))
+        return 200, kept(f"starters-confirmed-v1:{team}", KEEP["starters"], lambda: build_starters(team))
     if resource == "depth":
         team = arg("team").upper()
         if team not in {"ATL", "BOS", "BKN", "CHA", "CHI", "CLE", "DAL", "DEN", "DET", "GSW", "HOU", "IND", "LAC", "LAL", "MEM", "MIA", "MIL", "MIN", "NOP", "NYK", "OKC", "ORL", "PHI", "PHX", "POR", "SAC", "SAS", "TOR", "UTA", "WAS"}:
