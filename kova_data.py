@@ -447,7 +447,8 @@ def build_league():
                                "chance": no_vig.get("home")},
                       "away": {"team": kova(away), "record": records.get(away), "price": (odds.get("away") or {}).get("moneyline"),
                                "chance": no_vig.get("away")},
-                      "spread": (odds.get("home") or {}).get("spread"), "total": odds.get("total")})
+                      "spread": (odds.get("home") or {}).get("spread"), "total": odds.get("total"),
+                      "espnPredictor": report.get("predictor"), "draftKingsSpread": report.get("draftKingsSpread")})
     # Days of rest before each team's next game.
     rest = {}
     for abbr, start in starts.items():
@@ -821,7 +822,7 @@ def build_depth(team):
 def answer(resource, query):
     arg = lambda name: (query.get(name) or [""])[0].strip()
     if resource == "league":
-        return 200, kept("league-starter-windows-v1", KEEP["league"], build_league)
+        return 200, kept("league-matchup-market-v1", KEEP["league"], build_league)
     if resource == "player":
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:

@@ -143,6 +143,25 @@ def _odds(summary, teams):
     return result
 
 
+def _draftkings_spreads(summary):
+    for pick in summary.get("pickcenter") or []:
+        provider = pick.get("provider") or {}
+        name = re.sub(r"[^a-z]", "", str(provider.get("name") or "").lower())
+        if str(provider.get("id")) != "100" and name != "draftkings":
+            continue
+        market = pick.get("pointSpread") or {}
+        sides = {}
+        for side in ("away", "home"):
+            latest = (market.get(side) or {}).get("close") or {}
+            line = _number(latest.get("line"))
+            price = _number(latest.get("odds"))
+            if line is not None:
+                sides[side] = {"line": line, "price": price}
+        if sides:
+            return sides
+    return None
+
+
 def _own_score_first(score, result):
     """ESPN writes these winner-first ("93-77" for a 77-93 loss, and
     "86-84 OT" with the overtime marker after both numbers)."""
@@ -245,7 +264,7 @@ def _series(summary):
 
 
 def matchup(event_id: str, league: str = "wnba") -> dict:
-    key = f"krazy_data:{league}:v1:matchup:{event_id}"
+    key = f"krazy_data:{league}:v2:matchup:{event_id}"
     cached = _cached(key)
     if cached is not None:
         return cached
@@ -270,6 +289,7 @@ def matchup(event_id: str, league: str = "wnba") -> dict:
         "teams": teams,
         "predictor": {"home": home_p, "away": away_p} if home_p is not None and away_p is not None else None,
         "odds": _odds(summary, teams),
+        "draftKingsSpread": _draftkings_spreads(summary),
         "lastFive": _last_five(summary),
         "standings": _standings(summary, teams_by_id),
         "injuries": _injuries(summary),
