@@ -829,6 +829,23 @@ def answer(resource, query):
         return 200, kept(f"depth-v1:{team}", 15 * 60, lambda: build_depth(team))
     if resource == "trends":
         return 200, kept("trends-profiles-v1", 120, build_trends)
+    if resource == "line-archive-status":
+        import line_archive
+        import line_moves
+        from datetime import date
+
+        requested = arg("date")
+        try:
+            day = date.fromisoformat(requested).isoformat() if requested else line_archive.day_of(time.time())
+        except ValueError:
+            return 400, {"error": "Use an archive date in YYYY-MM-DD format."}
+        try:
+            match = line_moves._pipeline([["HLEN", line_archive.key("nba", day)]])
+            if match is None:
+                return 503, {"error": "Line archive storage is unavailable."}
+            return 200, {"date": day, "archivedLines": int(match[0]), "captureEnabled": line_moves.enabled()}
+        except Exception:  # noqa: BLE001 -- a failed read is distinct from an empty archive.
+            return 503, {"error": "Line archive storage is unavailable."}
     return 404, {"error": "Unknown resource."}
 
 
