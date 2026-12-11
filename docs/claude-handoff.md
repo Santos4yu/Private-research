@@ -1,3 +1,5 @@
+Dec 10: Docker explicitly enables PrizePicks line capture. Kova's read-only line-archive-status resource reports the stored NBA line count by archive date.
+
 Dec 9: Kova's exact-position defense uses NBA.com confirmed starting slots matched to all ten ESPN box-score starters. Counts and averages are per opposing starter by opening position. The committed 2027 archive is a backfill from the official NBA daily lineup feed. Later dates refresh via the same feed. The audit matched 324 of 342 season games and ranked all 30 teams in all five slots. Season ranks require 10 verified games per team. Recent ranks use the team's actual last 10 or 5 games with at least 3 or 2 verified games per team respectively. All 30 teams are required. Historical comparisons use pregame season defense snapshots.
 
 Dec 9: Five-position Kova defense uses dated ESPN assignments and completed box scores. Ambiguous games are excluded per slot, ranks require ten covered games and 25 teams, and historical snapshots exclude the target day.

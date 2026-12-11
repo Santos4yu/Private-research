@@ -23,6 +23,15 @@ def row(player_id, market, line, modifier="standard", starts="2026-12-09T00:00:0
 
 
 class KovaTests(unittest.TestCase):
+    def test_archive_status_reads_saved_count(self):
+        import line_moves
+        with mock.patch.object(line_moves, "_pipeline", return_value=[12]) as read, \
+                mock.patch.object(line_moves, "enabled", return_value=True):
+            status, answer = self.kova.answer("line-archive-status", {"date": ["2026-12-10"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(answer, {"date": "2026-12-10", "archivedLines": 12, "captureEnabled": True})
+        read.assert_called_once_with([["HLEN", "krazy:lines:v1:nba:2026-12-10"]])
+
     def test_recent_starter_windows_do_not_backfill_missing_games(self):
         from backend.sports.wnba.nba_starter_slots import SLOTS
 
