@@ -49,6 +49,8 @@ RECHECK_SECONDS = 10 * 60
 # Same reasoning as the NFL board: stay well inside the 60s function limit,
 # store what finished, and let the next build fetch the rest.
 BUILD_DEADLINE_SECONDS = 40
+# ESPN game summaries fetched at once by a build (each is large in memory).
+BUILD_WORKERS = 4
 
 # One player's line in one game, in this order.
 FIELDS = ("min", "pts", "reb", "ast", "fgm", "fga", "tpm", "tpa", "ftm", "fta",
@@ -144,14 +146,17 @@ def _team_schedules(season: int, teams: dict) -> list[dict]:
             events = espn(f"/teams/{team_id}/schedule", {"season": season, "seasontype": kind}, 20, league="nba").get("events", [])
         except Exception:  # noqa: BLE001 -- the next build asks again
             return []
-        return [{**event, "season": {**(event.get("season") or {}), "type": kind}} for event in events]
+        # Each team's raw schedule is boiled down to the small game rows at
+        # once: holding ~1,200 raw ESPN events until the end cost ~75 MB on a
+        # 512 MB server, every top-up.
+        return _listing([{**event, "season": {**(event.get("season") or {}), "type": kind}} for event in events], teams)
     jobs = [(team["id"], kind) for team in teams.values() for kind in (2, 3)]
-    events = {}
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    games = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
         for batch in pool.map(load, jobs):
-            for event in batch:
-                events.setdefault(str(event.get("id")), event)
-    return _listing(events.values(), teams)
+            for game in batch:
+                games.setdefault(game["id"], game)
+    return sorted(games.values(), key=lambda game: game["date"] or "")
 
 
 def _listing(events, teams: dict) -> list[dict]:
@@ -453,23 +458,32 @@ def build(season: int, deadline_seconds: float | None = BUILD_DEADLINE_SECONDS, 
     missing = [game for game in listing if game["completed"] and game["id"] not in games]
     failed, partial = [], False
     if missing:
-        executor = ThreadPoolExecutor(max_workers=12)
+        # A few summaries at a time, each dropped once its box score is read:
+        # a raw ESPN summary is large, and holding a dozen at once took the
+        # 512 MB server over its limit on busy nights.
+        executor = ThreadPoolExecutor(max_workers=BUILD_WORKERS)
         try:
-            futures = [(game, executor.submit(espn, "/summary", {"event": game["id"]}, 20, league)) for game in missing]
-            for game, future in futures:
-                remaining = None
-                if deadline_seconds is not None:
-                    remaining = deadline_seconds - (time.monotonic() - started)
-                    if remaining <= 0:
+            for start in range(0, len(missing), BUILD_WORKERS):
+                batch = [(game, executor.submit(espn, "/summary", {"event": game["id"]}, 20, league))
+                         for game in missing[start:start + BUILD_WORKERS]]
+                for index, (game, future) in enumerate(batch):
+                    remaining = None
+                    if deadline_seconds is not None:
+                        remaining = deadline_seconds - (time.monotonic() - started)
+                        if remaining <= 0:
+                            partial = True
+                            break
+                    try:
+                        games[game["id"]] = extract_game(future.result(timeout=remaining), game, players)
+                    except FuturesTimeout:
                         partial = True
                         break
-                try:
-                    games[game["id"]] = extract_game(future.result(timeout=remaining), game, players)
-                except FuturesTimeout:
-                    partial = True
+                    except Exception:  # noqa: BLE001 -- one bad game must not lose the season
+                        failed.append(game["id"])
+                    batch[index] = (game, None)  # the raw summary can go now
+                del batch
+                if partial:
                     break
-                except Exception:  # noqa: BLE001 -- one bad game must not lose the season
-                    failed.append(game["id"])
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
     payload = {

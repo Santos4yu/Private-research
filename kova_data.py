@@ -101,7 +101,8 @@ def _wnba():
 # (start_background, below) rebuild the heavy answers before anyone asks.
 
 SAVED_FOR = 2 * 24 * 3600  # how long KV keeps a copy (served stale meanwhile)
-_refresh_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kova-refresh")
+# One background rebuild at a time: the server has 512 MB.
+_refresh_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kova-refresh")
 _refreshing: set = set()
 
 
@@ -805,7 +806,7 @@ def build_starters(team):
 # ---------------------------------------------------------------- trends
 
 TREND_BUDGET = 8
-_trend_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="kova-trends")
+_trend_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="kova-trends")
 _trend_jobs = {}
 _trend_lock = threading.Lock()
 
@@ -1120,6 +1121,8 @@ def refresh_heavy():
         except Exception:  # noqa: BLE001 -- that one keeps its old copy
             failed += 1
         time.sleep(HEAVY_PAUSE)  # room for visitors on a 0.1-CPU server
+    import gc
+    gc.collect()
     print(f"kova: rebuilt {len(jobs) - failed}/{len(jobs)} saved answers in {time.time() - started:.0f}s", flush=True)
 
 
@@ -1159,7 +1162,7 @@ def _background_loop():
             import traceback
             traceback.print_exc()
         league = _memory.get(LEAGUE)
-        if not _background["heavy"] and (league is None or time.time() - league[0] >= LEAGUE_EVERY):
+        if not _background["heavy"] and LEAGUE not in _refreshing and (league is None or time.time() - league[0] >= LEAGUE_EVERY):
             _refresh_later(LEAGUE, build_league)
         due = time.time() - _background["heavyAt"] >= HEAVY_EVERY
         if not due and time.time() - finals_checked >= FINALS_EVERY:

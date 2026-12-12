@@ -1,3 +1,11 @@
+Dec 12 (c): Render "exceeded its memory limit" (512 MB) and restarted. Measured locally with real ESPN data:
+- The Kova background rebuild (170 players + 30 teams) peaks at only 133 MB, and player pages are ~0.1 MB each.
+- The heavy part was the season top-up (league.build, run after games finish, which the 5-minute league refresh now reaches often on game nights). _team_schedules held all ~1,231 raw ESPN schedule events (60 team requests, 12 at a time) before trimming them: about +80 MB per top-up. A 12-game top-up peaked at +109 MB.
+- Fixes: each team's schedule is reduced to game rows as it arrives (6 at a time), summaries are fetched 4 at a time (BUILD_WORKERS) and dropped once read, Kova's background pool runs one rebuild at a time with 3 game-log fetches (was 2 and 8), there's no league refresh while one is queued or the heavy job runs, and gc runs after the heavy job. The Dockerfile sets MALLOC_ARENA_MAX=2 (glibc per-thread heaps).
+- Result: a 12-game top-up peaks at +20 MB (was +109) and the schedule step at +15 MB (was ~+80), same 1,231 games.
+- Repeated top-ups don't climb (no leak).
+- Not measured: PrizePicks' feed size (blocked from the cloud container) and PropScout's own daily jobs, which share the process. If Render warns again, check its Metrics tab for the time of day.
+
 Dec 12 (b): Kova's with / without filters. backend/sports/wnba/context.game_notes_many adds `played` and `sat` per game: every teammate's ESPN id, using the same roster spans as the "out" list. A player before he joined or after he left is in neither list, and someone listed with no minutes counts as sat. kova_data._game_rows sends them as `teamPlayed` / `teamSat`; the player cache key moved to player-base-v4. Only this season's stored games carry them, so last season's games don't match a with/without filter. Kova's depth chart uses them (santos4yu/kova). tests/test_wnba_context.py covers joined-midseason and no-minutes cases. Also Dec 12: the 5-minute league refresh is confirmed live (02:19 -> 02:25 by itself).
 
 Dec 12: Kova answers come from saved copies, kept current in the background (kova_data.py). The goal: Trends and the other heavy answers load at once, like the old site, with fresh lines.

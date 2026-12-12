@@ -12,11 +12,13 @@ RUN npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build
 
-# The server: Python and the back end.
+# The server: Python and the back end. MALLOC_ARENA_MAX=2: many threads each
+# grow their own glibc heap otherwise, and the free plan has 512 MB.
 FROM python:3.12-slim
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2 \
     LINE_MOVES=1 \
     PROPSCOUT_CRONS=1
 COPY requirements.txt ./
