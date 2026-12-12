@@ -17,7 +17,7 @@ def load():
     return module
 
 
-def row(player_id, market, line, modifier="standard", starts="2026-12-09T00:00:00+00:00"):
+def row(player_id, market, line, modifier="standard", starts="2099-12-09T00:00:00+00:00"):
     return {"playerId": player_id, "marketKey": market, "market": "Points", "line": line, "modifier": modifier,
             "startsAt": starts, "gameState": "pre"}
 
@@ -124,9 +124,9 @@ class KovaTests(unittest.TestCase):
                           row("1", "player_points", 29.5, "demon"), row("1", "player_points", 31.5, "demon"),
                           row("2", "player_points", 10.5), row("1", "player_rebounds", 3.5, "goblin")]}
         moves = [{"kind": "line", "stat": "Points", "from": 25.5, "to": 26.5, "at": "2026-12-08T18:00:00+00:00",
-                  "startsAt": "2026-12-09T00:00:00+00:00"},
+                  "startsAt": "2099-12-09T00:00:00+00:00"},
                  {"kind": "line", "stat": "Points", "from": 24.5, "to": 25.5, "at": "2026-12-08T16:00:00+00:00",
-                  "startsAt": "2026-12-09T00:00:00+00:00"},
+                  "startsAt": "2099-12-09T00:00:00+00:00"},
                  {"kind": "line", "stat": "Rebounds", "from": 3.5, "to": 4.5, "at": "2026-12-08T16:00:00+00:00"}]
         with mock.patch.object(w, "_nba_board", return_value=board), \
                 mock.patch.object(line_moves, "player_moves", return_value=moves), \
@@ -237,6 +237,102 @@ class KovaTests(unittest.TestCase):
         self.assertEqual(self.kova.answer("depth",{"team":["BAD"]})[0],400)
         with mock.patch.object(depth,"_get",return_value=({},"failed")):
             with self.assertRaises(ValueError): self.kova.build_depth("ORL")
+
+    def test_saved_copy_is_served_at_once_and_rebuilt_in_the_background(self):
+        import json
+        import threading
+        import time
+        module = load()
+        envelope = json.dumps({"at": time.time() - 99999, "value": {"old": True}})
+        rebuilt = threading.Event()
+
+        def build():
+            rebuilt.set()
+            return {"old": False}
+        with mock.patch.object(module.store, "get", return_value=envelope), \
+                mock.patch.object(module.store, "set", return_value=True):
+            started = time.time()
+            first = module.kept("thing", 60, build)
+            self.assertLess(time.time() - started, 0.5)
+            self.assertEqual(first["old"], True)
+            self.assertIn("updatedAt", first)
+            self.assertTrue(rebuilt.wait(5))
+            module._refresh_pool.shutdown(wait=True)
+            self.assertEqual(module.kept("thing", 60, build)["old"], False)
+
+    def test_nothing_saved_builds_once_and_saves(self):
+        module = load()
+        with mock.patch.object(module.store, "get", return_value=None), \
+                mock.patch.object(module.store, "set", return_value=True) as save:
+            value = module.kept("fresh", 60, lambda: {"n": 1})
+            again = module.kept("fresh", 60, lambda: {"n": 2})
+        self.assertEqual((value["n"], again["n"]), (1, 1))
+        self.assertTrue(value["updatedAt"])
+        save.assert_called_once()
+
+    def test_line_change_moves_hit_rates_and_started_lines_drop(self):
+        base = {"values": {"1": {"player_points": [30, 28, 27, 26, 25, 24, 23, 22, 21, 20]}}, "checked": ["1"],
+                "profiles": {"1": {"games": []}}}
+        found = self.kova.merge_trends(base, [row("1", "player_points", 23.5)])
+        self.assertEqual(found["rows"][0]["hits"], [1, 1, 1, 1, 1, 1, 0, 0, 0, 0])
+        self.assertEqual(self.kova.merge_trends(base, [row("1", "player_points", 24.5)])["rows"], [])
+        moved = self.kova.merge_trends(base, [row("1", "player_points", 22.5)])
+        self.assertEqual(sum(moved["rows"][0]["hits"]), 7)
+        self.assertEqual(moved["rows"][0]["line"], 22.5)
+        # Only hit rates follow the line: nothing here scores the matchup.
+        self.assertNotIn("score", moved["rows"][0])
+        started = self.kova.merge_trends(base, [row("1", "player_points", 22.5, starts="2020-01-01T00:00:00+00:00")])
+        self.assertEqual(started["rows"], [])
+        self.assertTrue(found["complete"])
+        newcomer = self.kova.merge_trends(base, [row("1", "player_points", 22.5), row("9", "player_points", 10.5)])
+        self.assertFalse(newcomer["complete"])
+
+    def test_trends_answer_follows_the_background_lines_without_rebuilding(self):
+        import time
+        module = load()
+        base = {"values": {"1": {"player_points": [30, 28, 27, 26, 25, 24, 23, 22, 21, 20]}}, "checked": ["1"],
+                "profiles": {"1": {"games": []}}, "complete": True}
+        module._remember(module.TREND_BASE, time.time(), base)
+        module._background["started"] = True
+        build = mock.Mock(side_effect=AssertionError("no rebuild on a request"))
+        with mock.patch.object(module, "build_trend_base", build):
+            module._lines.update(rows=[row("1", "player_points", 23.5)], at=time.time())
+            first = module.trends_answer()
+            module._lines.update(rows=[row("1", "player_points", 21.5)], at=time.time() + 1)
+            second = module.trends_answer()
+            module._lines.update(rows=[], at=time.time() + 2)
+            gone = module.trends_answer()
+        self.assertEqual(sum(first["rows"][0]["hits"]), 6)
+        self.assertEqual(sum(second["rows"][0]["hits"]), 8)
+        self.assertEqual(gone["rows"], [])
+        for answer in (first, second):
+            self.assertTrue(answer["linesAt"] and answer["statsUpdatedAt"] and answer["updatedAt"])
+        self.assertIs(module.trends_answer(), gone)  # composed once per read of the lines
+
+    def test_no_lines_read_yet_serves_saved_trends_without_started_lines(self):
+        import time
+        module = load()
+        module._remember(module.TREND_BASE, time.time(), {"values": {}, "checked": [], "profiles": {}})
+        module._remember(module.TREND_LIVE, time.time(), {"rows": [
+            {"id": "1", "startsAt": "2099-01-01T00:00:00+00:00"}, {"id": "2", "startsAt": "2020-01-01T00:00:00+00:00"}],
+            "updatedAt": "x"})
+        module._background["started"] = True
+        found = module.trends_answer()
+        self.assertEqual([item["id"] for item in found["rows"]], ["1"])
+        module._lines.update(rows=[row("1", "player_points", 1.5)], at=time.time() - module.LINES_STALE - 5)
+        self.assertEqual(module.current_lines(), (None, None))
+
+    def test_big_copies_are_compressed_in_storage_and_read_back(self):
+        module = load()
+        kept = {}
+        value = {"rows": ["x" * 100] * 2000}
+        with mock.patch.object(module.store, "set", side_effect=lambda key, raw, ex=None: kept.update({key: raw})), \
+                mock.patch.object(module.store, "get", side_effect=lambda key: kept.get(key)):
+            module._save("big", 5.0, value)
+            raw = kept["kova:v1:big"]
+            self.assertTrue(raw.startswith("z:"))
+            self.assertLess(len(raw), 10000)
+            self.assertEqual(module._saved("big"), (5.0, value))
 
     def test_unknown_and_bad_requests(self):
         self.assertEqual(self.kova.answer("nope", {})[0], 404)

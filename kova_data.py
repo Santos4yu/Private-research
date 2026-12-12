@@ -11,17 +11,26 @@ minutes in KV so a free server isn't rebuilding it for each visit.
     /api/kova?resource=starters&team=X   starters who faced X, with their lines that night
     /api/kova?resource=trends            tonight's standard lines his last 10 games clear
 
+Answers come from saved copies (memory, else KV) and are rebuilt in the
+background (start_background, run by dev_server.py on the hosted copy): a
+visit waits on a build only when nothing is saved at all. PrizePicks is read
+every minute and its lines merged into the saved Trends and player pages.
+Every answer carries `updatedAt` (and Trends / players `linesAt` and
+`statsUpdatedAt`), also sent as the X-Kova-Updated-At header.
+
 Team codes are Kova's (GSW, NYK, SAS, NOP, UTA, WAS), not ESPN's short ones.
 Defense ranks keep this code's order (1 = allows the fewest); Kova flips them
 on screen.
 """
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import sys
 import threading
 import time
+import zlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
@@ -51,7 +60,10 @@ TREND_MIN_HITS = 6
 POSITION = {"PG": "G", "SG": "G", "G": "G", "SF": "F", "PF": "F", "F": "F", "C": "C"}
 POSITION_NAME = {"G": "Guard", "F": "Forward", "C": "Center"}
 
-KEEP = {"league": 10 * 60, "player": 10 * 60, "starters": 30 * 60, "trends": 15 * 60}
+# How old a saved answer may get before a visit rebuilds it in the background
+# (it is still served meanwhile). Game logs and starters only change when
+# games finish, which the background jobs watch for.
+KEEP = {"league": 10 * 60, "player": 3 * 3600, "starters": 3 * 3600, "trends": 15 * 60}
 PREFIX = "kova:v1"
 _memory: dict = {}
 _building: dict = {}
@@ -81,43 +93,128 @@ def _wnba():
 
 
 # ---------------------------------------------------------------- keeping
+#
+# Every answer is served from a saved copy (this server's memory, else KV)
+# whenever one exists, however old: a copy past its time is still served at
+# once and rebuilt in the background (stale-while-revalidate). A request
+# only waits on a build when there is no copy anywhere. The background jobs
+# (start_background, below) rebuild the heavy answers before anyone asks.
+
+SAVED_FOR = 2 * 24 * 3600  # how long KV keeps a copy (served stale meanwhile)
+_refresh_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kova-refresh")
+_refreshing: set = set()
+
+
+def _iso(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat() if seconds else None
+
 
 def _cache_seconds(name, value, seconds):
-    return min(seconds, 15) if name.startswith("trends") and value.get("complete") is False else seconds
+    if isinstance(value, dict) and value.get("complete") is False and name.startswith(("trends", "trend-base")):
+        # An unfinished Trends base: retried, but not so often a small server
+        # does nothing else.
+        return min(seconds, 15) if name.startswith("trends") else min(seconds, 15 * 60)
+    return seconds
+
+
+def _remember(name, at, value):
+    _memory[name] = (at, value)
+    if len(_memory) > 400:
+        for key in sorted(_memory, key=lambda key: _memory[key][0])[:100]:
+            _memory.pop(key, None)
+
+
+def _pack(text):
+    """Big copies go to KV compressed (Trends' base runs to megabytes)."""
+    if len(text) < 64 * 1024:
+        return text
+    return "z:" + base64.b64encode(zlib.compress(text.encode("utf-8"), 6)).decode("ascii")
+
+
+def _unpack(raw):
+    return zlib.decompress(base64.b64decode(raw[2:])).decode("utf-8") if raw.startswith("z:") else raw
+
+
+def _saved(name):
+    """(at, value) from KV, any age; None without one."""
+    try:
+        raw = store.get(f"{PREFIX}:{name}")
+        envelope = json.loads(_unpack(raw)) if raw else None
+        if isinstance(envelope, dict) and "value" in envelope:
+            return float(envelope.get("at") or 0), envelope["value"]
+    except Exception:  # noqa: BLE001 -- storage down: no saved copy
+        pass
+    return None
+
+
+def _save(name, at, value):
+    try:
+        store.set(f"{PREFIX}:{name}", _pack(json.dumps({"at": at, "value": value}, separators=(",", ":"))), ex=SAVED_FOR)
+    except Exception:  # noqa: BLE001 -- kept in memory only
+        pass
+
+
+def _gate(name):
+    with _lock:
+        return _building.setdefault(name, threading.Lock())
+
+
+def _built(name, build):
+    value = build()
+    at = time.time()
+    if isinstance(value, dict):
+        value["updatedAt"] = _iso(at)
+    _remember(name, at, value)
+    _save(name, at, value)
+    return at, value
+
+
+def rebuild(name, build):
+    """Build `name` now and save it, whatever its copy's age (the background
+    jobs). One build per name at a time."""
+    with _gate(name):
+        return _built(name, build)
+
+
+def _refresh_later(name, build):
+    with _lock:
+        if name in _refreshing:
+            return
+        _refreshing.add(name)
+
+    def run():
+        try:
+            rebuild(name, build)
+        except Exception:  # noqa: BLE001 -- the old copy stands
+            import traceback
+            traceback.print_exc()
+        finally:
+            with _lock:
+                _refreshing.discard(name)
+    _refresh_pool.submit(run)
+
+
+def stamped(name, seconds, build):
+    """(saved at, value) for `name`: any saved copy at once (rebuilt in the
+    background once older than `seconds`); built here only with no copy."""
+    hit = _memory.get(name)
+    if hit is None:
+        with _gate(name):
+            hit = _memory.get(name)
+            if hit is None:
+                hit = _saved(name)
+                if hit is None:
+                    return _built(name, build)
+                if isinstance(hit[1], dict):
+                    hit[1].setdefault("updatedAt", _iso(hit[0]))
+                _remember(name, *hit)
+    if time.time() - hit[0] >= _cache_seconds(name, hit[1], seconds):
+        _refresh_later(name, build)
+    return hit
 
 
 def kept(name, seconds, build):
-    """build(), kept `seconds` in this server's memory and in KV. One build
-    per name at a time; a second asker waits for it."""
-    now = time.time()
-    hit = _memory.get(name)
-    if hit and now - hit[0] < _cache_seconds(name, hit[1], seconds):
-        return hit[1]
-    with _lock:
-        gate = _building.setdefault(name, threading.Lock())
-    with gate:
-        hit = _memory.get(name)
-        if hit and time.time() - hit[0] < _cache_seconds(name, hit[1], seconds):
-            return hit[1]
-        try:
-            raw = store.get(f"{PREFIX}:{name}")
-            envelope = json.loads(raw) if raw else None
-            if envelope and time.time() - float(envelope.get("at", 0)) < _cache_seconds(name, envelope["value"], seconds):
-                _memory[name] = (float(envelope["at"]), envelope["value"])
-                return envelope["value"]
-        except Exception:  # noqa: BLE001 -- storage down: build it
-            pass
-        value = build()
-        _memory[name] = (time.time(), value)
-        if len(_memory) > 400:
-            for key in sorted(_memory, key=lambda key: _memory[key][0])[:100]:
-                _memory.pop(key, None)
-        try:
-            store.set(f"{PREFIX}:{name}", json.dumps({"at": time.time(), "value": value}, separators=(",", ":")),
-                      ex=_cache_seconds(name, value, seconds) * 2)
-        except Exception:  # noqa: BLE001 -- kept in memory only
-            pass
-        return value
+    return stamped(name, seconds, build)[1]
 
 
 def _season():
@@ -538,20 +635,22 @@ def _zones(payload, player_id):
     return zones if found else None
 
 
-def _prizepicks(player_id, name):
+def _prizepicks(player_id, name, board=None):
     """His PrizePicks lines tonight by Kova stat: the standard line, goblins
     and demons, and the standard line's moves (line_moves), newest first."""
     import line_moves
     w = _wnba()
-    try:
-        board = w._nba_board(include_history=False).get("rows") or []
-    except Exception:  # noqa: BLE001 -- PrizePicks down: no lines
+    if board is None:
+        board = current_lines()[0]
+    if not board:
         return {}
     lines = {}
     for row in board:
         stat = MARKETS.get(row.get("marketKey"))
         if str(row.get("playerId") or "") != player_id or not stat or row.get("gameState") not in (None, "pre"):
             continue
+        if _started(row.get("startsAt")):
+            continue  # started since PrizePicks was last read
         entry = lines.setdefault(stat, {"standard": None, "goblins": [], "demons": [], "startsAt": row.get("startsAt"),
                                         "stat": row.get("market")})
         kind = row.get("modifier") or "standard"
@@ -580,7 +679,7 @@ def _prizepicks(player_id, name):
     return lines
 
 
-def build_player(player_id):
+def build_player(player_id, with_lines=True):
     from backend.sports.wnba import context
     season, own, payload = _season()
     notes = context.game_notes([own], player_id) if own.get("games") else {}
@@ -603,9 +702,35 @@ def build_player(player_id):
         for entry in entries:
             if str(entry.get("id")) == player_id:
                 name = entry.get("name") or ""
-    return {"id": player_id, "season": season, "games": games, "shots": _zones(own, player_id) if own.get("games") else None,
-            "usage": usage, "prizepicks": _prizepicks(player_id, name) if name else {},
+    return {"id": player_id, "name": name, "season": season, "games": games,
+            "shots": _zones(own, player_id) if own.get("games") else None, "usage": usage,
+            "prizepicks": (_prizepicks(player_id, name) if name else {}) if with_lines else {},
             "fetchedAt": datetime.now(timezone.utc).isoformat()}
+
+
+_player_answers: dict = {}
+
+
+def player_answer(player_id):
+    """His saved games (rebuilt in the background) with tonight's lines as
+    of the last PrizePicks check, composed once per check."""
+    name = f"player-base-v3:{player_id}"
+    at, base = stamped(name, KEEP["player"], lambda: build_player(player_id, with_lines=False))
+    rows, lines_at = current_lines()
+    key = (at, lines_at)
+    hit = _player_answers.get(player_id)
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        prizepicks = _prizepicks(player_id, base.get("name") or "", rows) if base.get("name") else {}
+    except Exception:  # noqa: BLE001 -- the games stand without the lines
+        prizepicks = {}
+    value = {**base, "prizepicks": prizepicks, "statsUpdatedAt": base.get("updatedAt") or _iso(at),
+             "linesAt": _iso(lines_at), "updatedAt": _iso(max(at, lines_at or 0))}
+    if len(_player_answers) > 300:
+        _player_answers.clear()
+    _player_answers[player_id] = (key, value)
+    return value
 
 
 # ---------------------------------------------------------------- starters vs a team
@@ -691,7 +816,7 @@ def _trend_history(w, player_id):
     return sorted(games.values(), key=lambda game: game.get("date") or "")
 
 
-def _trend_histories(w, ids):
+def _trend_histories(w, ids, budget=None):
     now = time.time()
     with _trend_lock:
         for player_id, (at, job) in list(_trend_jobs.items()):
@@ -701,7 +826,7 @@ def _trend_histories(w, ids):
             if player_id not in _trend_jobs:
                 _trend_jobs[player_id] = (now, _trend_pool.submit(_trend_history, w, player_id))
         jobs = {player_id: _trend_jobs[player_id][1] for player_id in ids}
-    wait(list(jobs.values()), timeout=TREND_BUDGET)
+    wait(list(jobs.values()), timeout=TREND_BUDGET if budget is None else budget)
     histories = {}
     for player_id, job in jobs.items():
         if not job.done():
@@ -750,32 +875,80 @@ def _stored_trend_inputs(ids):
 
 
 
-def build_trends():
-    """Tonight's standard lines (points, rebounds, assists, threes, PRA)
-    that his last 10 games cleared at least TREND_MIN_HITS times, best
-    first. Pending histories keep running across requests; incomplete
-    scans refresh quickly instead of caching a partial list for 15 minutes."""
-    w = _wnba()
+def _started(starts, now=None):
     try:
-        board = w._nba_board(include_history=False).get("rows") or []
-    except Exception:  # noqa: BLE001 -- no PrizePicks: no trends
-        return {"rows": [], "fetchedAt": datetime.now(timezone.utc).isoformat()}
-    wanted = [row for row in board if row.get("playerId") and (row.get("modifier") or "standard") == "standard"
-              and MARKETS.get(row.get("marketKey")) in TREND_STATS and row.get("gameState") in (None, "pre")]
-    ids = sorted({str(row["playerId"]) for row in wanted})
+        return bool(starts) and datetime.fromisoformat(str(starts).replace("Z", "+00:00")) <= (now or datetime.now(timezone.utc))
+    except ValueError:
+        return False
+
+
+def _trend_wanted(board, now=None):
+    """The standard lines Trends reads, still to start."""
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for row in board or []:
+        if not row.get("playerId") or (row.get("modifier") or "standard") != "standard":
+            continue
+        if MARKETS.get(row.get("marketKey")) not in TREND_STATS or row.get("gameState") not in (None, "pre"):
+            continue
+        if _started(row.get("startsAt"), now):
+            continue
+        out.append(row)
+    return out
+
+
+def build_trend_base(board=None, budget=None):
+    """The heavy half of Trends, built in the background: for each player
+    with a line, his last 10 games' values by stat (newest first) and his
+    profile. The lines themselves are merged in later (merge_trends)."""
+    w = _wnba()
+    if board is None:
+        board = current_lines()[0]
+    ids = sorted({str(row["playerId"]) for row in _trend_wanted(board)})
     season, own, histories, shots = _stored_trend_inputs(ids) if ids else (None, {}, {}, {})
     missing = [pid for pid in ids if pid not in histories]
     if missing:
-        histories.update(_trend_histories(w, missing))
+        histories.update(_trend_histories(w, missing, budget))
+    values = {}
+    for pid, history in histories.items():
+        logs = [log for log in history or [] if log.get("seasonKind") != "preseason" and (log.get("minutes") or 0) > 0]
+        mine = {}
+        for market, stat in MARKETS.items():
+            if stat not in TREND_STATS:
+                continue
+            found = [(log.get("values") or {}).get(market) for log in logs]
+            found = [value for value in found if value is not None][-10:]
+            if len(found) == 10:
+                mine[market] = list(reversed(found))
+        values[pid] = mine
+    from backend.sports.wnba.context import game_notes_many
+    notes = game_notes_many([own], set(histories)) if histories else {}
+    profiles = {}
+    for pid in histories:
+        games = _game_rows(pid, season, notes.get(pid) or {}, raw_rows=histories[pid])
+        used = [game["usage"] for game in games if game["current"] and game["type"] != "pre" and game["usage"] is not None]
+        usage = {"season": round(sum(used) / len(used), 1), "l5": round(sum(used[:5]) / len(used[:5]), 1)} if len(used) >= 3 else None
+        fields = ("id", "date", "opp", "current", "type", "min", "pts", "reb", "ast", "tpm", "without")
+        profiles[pid] = {"games": [{key: g[key] for key in fields} for g in games if g["type"] != "pre"],
+                         "shots": shots.get(pid), "usage": usage}
+    return {"season": season, "values": values, "profiles": profiles, "checked": sorted(histories),
+            "complete": len(histories) == len(ids), "finals": sorted(_finals()),
+            "fetchedAt": datetime.now(timezone.utc).isoformat()}
+
+
+def merge_trends(base, board, now=None):
+    """Trends at the current lines: each standard line his last 10 cleared
+    at least TREND_MIN_HITS times, best first. Hit rates follow the line;
+    nothing here scores the matchup."""
+    wanted = _trend_wanted(board, now)
+    ids = {str(row["playerId"]) for row in wanted}
+    values, checked = base.get("values") or {}, set(base.get("checked") or ())
     rows = []
     for row in wanted:
-        logs = [log for log in histories.get(str(row["playerId"])) or [] if log.get("seasonKind") != "preseason"]
-        logs = [log for log in logs if (log.get("minutes") or 0) > 0]
-        values = [(log.get("values") or {}).get(row["marketKey"]) for log in logs]
-        values = [value for value in values if value is not None][-10:]
-        if len(values) < 10:
+        last10 = (values.get(str(row["playerId"])) or {}).get(row["marketKey"])
+        if not last10 or len(last10) < 10:
             continue
-        hits = [value > row["line"] for value in reversed(values)]
+        hits = [value > row["line"] for value in last10]
         if sum(hits) < TREND_MIN_HITS:
             continue
         streak = 0
@@ -786,19 +959,52 @@ def build_trends():
         rows.append({"id": str(row["playerId"]), "stat": MARKETS[row["marketKey"]], "line": row["line"],
                      "hits": [1 if hit else 0 for hit in hits], "streak": streak, "league": "NBA", "startsAt": row.get("startsAt")})
     rows.sort(key=lambda item: (-sum(item["hits"]), -item["streak"]))
-    from backend.sports.wnba.context import game_notes_many
-    selected = {row["id"] for row in rows}
-    notes = game_notes_many([own], selected) if selected else {}
-    profiles = {}
-    for pid in selected:
-        games = _game_rows(pid, season, notes[pid], raw_rows=histories[pid])
-        used = [game["usage"] for game in games if game["current"] and game["type"] != "pre" and game["usage"] is not None]
-        usage = {"season": round(sum(used) / len(used), 1), "l5": round(sum(used[:5]) / len(used[:5]), 1)} if len(used) >= 3 else None
-        fields = ("id", "date", "opp", "current", "type", "min", "pts", "reb", "ast", "tpm", "without")
-        profiles[pid] = {"games": [{key: g[key] for key in fields} for g in games if g["type"] != "pre"],
-                         "shots": shots.get(pid), "usage": usage}
-    return {"rows": rows, "profiles": profiles, "players": len(histories), "asked": len(ids), "complete": len(histories) == len(ids),
+    profiles = base.get("profiles") or {}
+    return {"rows": rows, "profiles": {pid: profiles[pid] for pid in {row["id"] for row in rows} if pid in profiles},
+            "players": len(ids & checked), "asked": len(ids), "complete": ids <= checked,
             "fetchedAt": datetime.now(timezone.utc).isoformat()}
+
+
+def build_trends():
+    """Base and lines in one go (no background jobs, and the tests)."""
+    board = current_lines()[0]
+    return merge_trends(build_trend_base(board), board)
+
+
+TREND_BASE = "trend-base-v1"
+TREND_LIVE = "trends-live-v1"
+TREND_BASE_KEEP = 3 * 3600
+_trend_answer = {"key": None, "value": None}
+
+
+def trends_answer():
+    """Saved Trends at the latest PrizePicks lines. With no lines read yet
+    (the server just started), the last saved Trends, minus started lines."""
+    building = TREND_BASE not in _memory and _gate(TREND_BASE).locked()
+    if not building:
+        at, base = stamped(TREND_BASE, TREND_BASE_KEEP, lambda: build_trend_base(budget=90))
+    rows, lines_at = current_lines()
+    if rows is None or building:
+        # No lines yet, or the first base is still being built (a new
+        # server): the last saved Trends rather than a wait.
+        saved = _memory.get(TREND_LIVE) or _saved(TREND_LIVE) or _saved("trends-profiles-v1")
+        if saved:
+            value = saved[1]
+            return {**value, "rows": [row for row in value.get("rows") or [] if not _started(row.get("startsAt"))]}
+        if building:
+            at, base = stamped(TREND_BASE, TREND_BASE_KEEP, lambda: build_trend_base(budget=90))
+        rows = rows or []
+    key = (at, lines_at)
+    if _trend_answer["key"] == key:
+        return _trend_answer["value"]
+    value = merge_trends(base, rows)
+    value.update(statsUpdatedAt=base.get("updatedAt") or _iso(at), linesAt=_iso(lines_at),
+                 updatedAt=_iso(max(at, lines_at or 0)))
+    if not value["complete"] and time.time() - at > 10 * 60:
+        # Players new on the board since the base was built.
+        _refresh_later(TREND_BASE, lambda: build_trend_base(budget=90))
+    _trend_answer.update(key=key, value=value)
+    return value
 
 
 # ---------------------------------------------------------------- current depth charts
@@ -817,6 +1023,161 @@ def build_depth(team):
     return {"team": team, "positions": positions, "source": "ESPN", "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
+# ---------------------------------------------------------------- background jobs
+#
+# Started with the server (dev_server.py, on Render). Two loops' worth of work
+# on one thread:
+#   - PrizePicks every LINES_EVERY seconds (no faster): the lines Trends and
+#     the player pages read, merged into the saved Trends;
+#   - the heavy answers (league, Trends' base, starters vs every team, the
+#     players with lines) rebuilt and saved every HEAVY_EVERY, and soon after
+#     games go final, so no visitor waits on them.
+
+LINES_EVERY = 60
+LINES_STALE = 20 * 60  # lines older than this (PrizePicks down) are not shown
+HEAVY_EVERY = 6 * 3600
+FINALS_EVERY = 10 * 60
+HEAVY_GAP = 30 * 60  # at most one rebuild for finished games this often
+HEAVY_PAUSE = 0.5
+TEAMS = ("ATL", "BOS", "BKN", "CHA", "CHI", "CLE", "DAL", "DEN", "DET", "GSW", "HOU", "IND", "LAC", "LAL", "MEM", "MIA",
+         "MIL", "MIN", "NOP", "NYK", "OKC", "ORL", "PHI", "PHX", "POR", "SAC", "SAS", "TOR", "UTA", "WAS")
+_lines = {"at": 0.0, "rows": None, "signature": None, "saved": 0.0, "dirty": False}
+_background = {"started": False, "heavy": False, "heavyAt": 0.0}
+
+
+def poll_lines():
+    """PrizePicks now (not its two-minute copy): the NBA board's rows."""
+    import prizepicks_export_core as feed
+    w = _wnba()
+    feed._fetch_projection_rows(force=True, league="NBA")
+    loaded = (feed._PROJECTION_CACHE.get("NBA") or {}).get("loaded_at") or time.time()
+    w._nba_memory["at"] = 0.0  # the board from the rows just read
+    rows = w._nba_board(include_history=False).get("rows") or []
+    _lines.update(at=float(loaded), rows=rows)
+    return rows
+
+
+def current_lines():
+    """(rows, read at): the background reader's latest lines. Without the
+    background jobs (tests, a local run), the board read here. (None, None)
+    while the background reader has none yet or PrizePicks has been down
+    for LINES_STALE."""
+    if _background["started"]:
+        if _lines["rows"] is None or time.time() - _lines["at"] > LINES_STALE:
+            return None, None
+        return _lines["rows"], _lines["at"]
+    try:
+        board = _wnba()._nba_board(include_history=False)
+    except Exception:  # noqa: BLE001 -- PrizePicks down: no lines
+        return None, None
+    try:
+        at = datetime.fromisoformat(str(board.get("fetchedAt"))).timestamp()
+    except (TypeError, ValueError):
+        at = time.time()
+    return board.get("rows") or [], at
+
+
+def _finals():
+    """ESPN's finished NBA games yesterday and today (US dates)."""
+    w = _wnba()
+    east = datetime.now(timezone.utc) - timedelta(hours=5)
+    return {game["id"] for offset in (-1, 0) for game in w._safe(w._nba_day, (east + timedelta(days=offset)).strftime("%Y%m%d"), [])
+            if game.get("state") == "post"}
+
+
+def _after_lines():
+    """Trends at the new lines, saved (at most every few minutes) when they
+    changed, so a restart has them before PrizePicks is read again."""
+    rows = _lines["rows"] or []
+    signature = hash(tuple(sorted((str(row.get("playerId")), row.get("marketKey"), row.get("modifier"), row.get("line"))
+                                  for row in rows)))
+    if signature != _lines["signature"]:
+        _lines["signature"], _lines["dirty"] = signature, True
+    value = trends_answer()
+    if _lines.get("dirty") and time.time() - _lines["saved"] >= 180:
+        _lines["saved"], _lines["dirty"] = time.time(), False
+        _remember(TREND_LIVE, time.time(), value)
+        _save(TREND_LIVE, time.time(), value)
+
+
+def refresh_heavy():
+    """Rebuild and save every heavy answer, one at a time (a small server)."""
+    started = time.time()
+    jobs = [("league-matchup-market-v1", build_league), (TREND_BASE, lambda: build_trend_base(budget=180))]
+    jobs += [(f"starters-confirmed-v1:{team}", lambda team=team: build_starters(team)) for team in TEAMS]
+    ids = {str(row["playerId"]) for row in (_lines["rows"] or []) if row.get("playerId")}
+    ids |= {name.split(":", 1)[1] for name in list(_memory) if name.startswith("player-base-v3:")}
+    jobs += [(f"player-base-v3:{pid}", lambda pid=pid: build_player(pid, with_lines=False)) for pid in sorted(ids)[:250]]
+    failed = 0
+    for name, build in jobs:
+        try:
+            rebuild(name, build)
+        except Exception:  # noqa: BLE001 -- that one keeps its old copy
+            failed += 1
+        time.sleep(HEAVY_PAUSE)  # room for visitors on a 0.1-CPU server
+    print(f"kova: rebuilt {len(jobs) - failed}/{len(jobs)} saved answers in {time.time() - started:.0f}s", flush=True)
+
+
+def _heavy_in_background():
+    if _background["heavy"]:
+        return
+    _background["heavy"] = True
+    _background["heavyAt"] = time.time()
+
+    def run():
+        try:
+            refresh_heavy()
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+        finally:
+            _background["heavy"] = False
+    threading.Thread(target=run, name="kova-heavy", daemon=True).start()
+
+
+def _background_loop():
+    saved = _memory.get(TREND_BASE) or _saved(TREND_BASE)
+    if saved:
+        _remember(TREND_BASE, *saved)
+        # A copy from before a restart counts: no full rebuild at every deploy.
+        _background["heavyAt"] = saved[0]
+    finals_checked = 0.0
+    while True:
+        began = time.time()
+        try:
+            poll_lines()
+        except Exception as error:  # noqa: BLE001 -- the last lines stand until LINES_STALE
+            print(f"kova: PrizePicks read failed ({type(error).__name__})", flush=True)
+        try:
+            _after_lines()
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+        due = time.time() - _background["heavyAt"] >= HEAVY_EVERY
+        if not due and time.time() - finals_checked >= FINALS_EVERY:
+            finals_checked = time.time()
+            try:
+                base = (_memory.get(TREND_BASE) or (0, {}))[1]
+                new = _finals() - set(base.get("finals") or ())
+                due = bool(new) and time.time() - _background["heavyAt"] >= HEAVY_GAP
+            except Exception:  # noqa: BLE001 -- ESPN down: next check
+                pass
+        if due:
+            _heavy_in_background()
+        time.sleep(max(5.0, LINES_EVERY - (time.time() - began)))
+
+
+def start_background():
+    """Start the background jobs once (dev_server.py calls this on Render)."""
+    with _lock:
+        if _background["started"]:
+            return False
+        _background["started"] = True
+    threading.Thread(target=_background_loop, name="kova-background", daemon=True).start()
+    print("kova: background lines and saved answers started", flush=True)
+    return True
+
+
 # ---------------------------------------------------------------- handler
 
 def answer(resource, query):
@@ -827,7 +1188,7 @@ def answer(resource, query):
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
             return 400, {"error": "A player id is required."}
-        return 200, kept(f"player-full-games-v2:{player_id}", KEEP["player"], lambda: build_player(player_id))
+        return 200, player_answer(player_id)
     if resource == "starters":
         team = arg("team").upper()
         if not team.isalpha() or not 2 <= len(team) <= 4:
@@ -839,7 +1200,7 @@ def answer(resource, query):
             return 400, {"error": "A valid NBA team is required."}
         return 200, kept(f"depth-v1:{team}", 15 * 60, lambda: build_depth(team))
     if resource == "trends":
-        return 200, kept("trends-profiles-v1", 120, build_trends)
+        return 200, trends_answer()
     if resource == "line-archive-status":
         import line_archive
         import line_moves
@@ -858,6 +1219,23 @@ def answer(resource, query):
         except Exception:  # noqa: BLE001 -- a failed read is distinct from an empty archive.
             return 503, {"error": "Line archive storage is unavailable."}
     return 404, {"error": "Unknown resource."}
+
+
+_bodies: dict = {}
+
+
+def _encoded(payload):
+    """The JSON bytes, worked out once per saved answer (answers are reused
+    as-is until rebuilt; the payload is held so its id isn't reused)."""
+    hit = _bodies.get(id(payload))
+    if hit and hit[0] is payload:
+        return hit[1]
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if isinstance(payload, dict) and payload.get("updatedAt"):
+        if len(_bodies) >= 64:
+            _bodies.pop(next(iter(_bodies)))
+        _bodies[id(payload)] = (payload, body)
+    return body
 
 
 class handler(BaseHTTPRequestHandler):
@@ -881,10 +1259,14 @@ class handler(BaseHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             status, payload = 503, {"error": "Kova's data is temporarily unavailable."}
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        body = _encoded(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "public, max-age=60, stale-while-revalidate=300" if status == 200 else "no-store")
+        live = resource in ("trends", "player")
+        self.send_header("Cache-Control", ("public, max-age=30, stale-while-revalidate=60" if live else
+                                           "public, max-age=60, stale-while-revalidate=300") if status == 200 else "no-store")
+        if status == 200 and isinstance(payload, dict) and payload.get("updatedAt"):
+            self.send_header("X-Kova-Updated-At", str(payload["updatedAt"]))
         self.send_header("Content-Length", str(len(body)))
         self._cors()
         self.end_headers()

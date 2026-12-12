@@ -273,5 +273,10 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT") or (sys.argv[1] if len(sys.argv) > 1 else 8793))
     if os.getenv("PROPSCOUT_CRONS") == "1":
         _run_daily_jobs(port)
+    # Kova's saved answers and minute-by-minute PrizePicks lines, kept
+    # current in the background (kova_data.start_background) on the hosted
+    # copy; KOVA_BACKGROUND=1 or 0 turns it on or off anywhere.
+    if os.getenv("KOVA_BACKGROUND", os.getenv("PROPSCOUT_CRONS", "0")) == "1":
+        sys.modules["api_kova"].start_background()
     print(f"PropScout running: open http://localhost:{port}", flush=True)
     ThreadingHTTPServer(("", port), functools.partial(Handler, directory=str(static_root))).serve_forever()
