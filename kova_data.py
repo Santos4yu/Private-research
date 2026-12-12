@@ -1039,6 +1039,8 @@ HEAVY_EVERY = 6 * 3600
 FINALS_EVERY = 10 * 60
 HEAVY_GAP = 30 * 60  # at most one rebuild for finished games this often
 HEAVY_PAUSE = 0.5
+LEAGUE = "league-matchup-market-v1"
+LEAGUE_EVERY = 5 * 60  # tonight's injuries and prices, kept current without a visit
 TEAMS = ("ATL", "BOS", "BKN", "CHA", "CHI", "CLE", "DAL", "DEN", "DET", "GSW", "HOU", "IND", "LAC", "LAL", "MEM", "MIA",
          "MIL", "MIN", "NOP", "NYK", "OKC", "ORL", "PHI", "PHX", "POR", "SAC", "SAS", "TOR", "UTA", "WAS")
 _lines = {"at": 0.0, "rows": None, "signature": None, "saved": 0.0, "dirty": False}
@@ -1103,7 +1105,7 @@ def _after_lines():
 def refresh_heavy():
     """Rebuild and save every heavy answer, one at a time (a small server)."""
     started = time.time()
-    jobs = [("league-matchup-market-v1", build_league), (TREND_BASE, lambda: build_trend_base(budget=180))]
+    jobs = [(LEAGUE, build_league), (TREND_BASE, lambda: build_trend_base(budget=180))]
     jobs += [(f"starters-confirmed-v1:{team}", lambda team=team: build_starters(team)) for team in TEAMS]
     ids = {str(row["playerId"]) for row in (_lines["rows"] or []) if row.get("playerId")}
     ids |= {name.split(":", 1)[1] for name in list(_memory) if name.startswith("player-base-v3:")}
@@ -1153,6 +1155,9 @@ def _background_loop():
         except Exception:  # noqa: BLE001
             import traceback
             traceback.print_exc()
+        league = _memory.get(LEAGUE)
+        if not _background["heavy"] and (league is None or time.time() - league[0] >= LEAGUE_EVERY):
+            _refresh_later(LEAGUE, build_league)
         due = time.time() - _background["heavyAt"] >= HEAVY_EVERY
         if not due and time.time() - finals_checked >= FINALS_EVERY:
             finals_checked = time.time()
@@ -1183,7 +1188,7 @@ def start_background():
 def answer(resource, query):
     arg = lambda name: (query.get(name) or [""])[0].strip()
     if resource == "league":
-        return 200, kept("league-matchup-market-v1", KEEP["league"], build_league)
+        return 200, kept(LEAGUE, KEEP["league"], build_league)
     if resource == "player":
         player_id = arg("id")
         if not player_id.isdigit() or len(player_id) > 12:
