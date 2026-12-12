@@ -200,15 +200,20 @@ def stamped(name, seconds, build):
     background once older than `seconds`); built here only with no copy."""
     hit = _memory.get(name)
     if hit is None:
-        with _gate(name):
-            hit = _memory.get(name)
-            if hit is None:
-                hit = _saved(name)
+        # The saved copy first, without the build lock: a background rebuild
+        # (as at every server start) holds it, and a visitor mustn't wait on
+        # that when a copy is already saved.
+        hit = _saved(name)
+        if hit is None:
+            with _gate(name):
+                hit = _memory.get(name) or _saved(name)
                 if hit is None:
                     return _built(name, build)
-                if isinstance(hit[1], dict):
-                    hit[1].setdefault("updatedAt", _iso(hit[0]))
-                _remember(name, *hit)
+        if isinstance(hit[1], dict):
+            hit[1].setdefault("updatedAt", _iso(hit[0]))
+        if name not in _memory:
+            _remember(name, *hit)
+        hit = _memory.get(name) or hit
     if time.time() - hit[0] >= _cache_seconds(name, hit[1], seconds):
         _refresh_later(name, build)
     return hit

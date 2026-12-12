@@ -260,6 +260,20 @@ class KovaTests(unittest.TestCase):
             module._refresh_pool.shutdown(wait=True)
             self.assertEqual(module.kept("thing", 60, build)["old"], False)
 
+    def test_saved_copy_is_served_while_a_rebuild_holds_the_lock(self):
+        # Server start: the background job is rebuilding (holding the lock)
+        # and memory is empty; the visitor gets the saved copy at once.
+        import json
+        import time
+        module = load()
+        envelope = json.dumps({"at": time.time() - 30, "value": {"saved": True}})
+        with mock.patch.object(module.store, "get", return_value=envelope):
+            with module._gate("busy"):
+                started = time.time()
+                value = module.kept("busy", 600, lambda: {"saved": False})
+                self.assertLess(time.time() - started, 0.5)
+        self.assertTrue(value["saved"])
+
     def test_nothing_saved_builds_once_and_saves(self):
         module = load()
         with mock.patch.object(module.store, "get", return_value=None), \
