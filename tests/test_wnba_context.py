@@ -447,6 +447,22 @@ class GameNoteTests(unittest.TestCase):
         notes = context.game_notes([None, season], "me")
         self.assertEqual([item["id"] for item in notes["g4"]["out"]], ["s"])
 
+    def test_who_played_and_who_sat_for_with_without_filters(self):
+        # Kova's depth-chart filters: every teammate by id, not only scorers.
+        # A signing who joined for the third game is in neither list before
+        # then; one listed with no minutes sat.
+        season = self.season()
+        for index in (2, 3, 4):
+            season["games"][f"g{index}"]["t"]["AAA"]["p"].append(row("n", 0 if index == 3 else 20, 4, starter=0))
+        season["players"]["n"] = ["New Signing", "G", None, "AAA"]
+        notes = context.game_notes([None, season], "me")
+        self.assertEqual(sorted(notes["g0"]["played"]), ["b", "c", "d", "e", "s"])
+        self.assertNotIn("n", notes["g0"]["played"] + notes["g0"]["sat"])
+        self.assertIn("n", notes["g2"]["played"])
+        self.assertIn("n", notes["g3"]["sat"])
+        self.assertIn("s", notes["g4"]["sat"])
+        self.assertNotIn("me", notes["g4"]["played"] + notes["g4"]["sat"])
+
     def test_no_minutes_no_usage(self):
         self.assertIsNone(context.usage_rate(row("me", 0, 0), [row("me", 0, 0)]))
         self.assertEqual(context.game_notes([None, None], "me"), {})

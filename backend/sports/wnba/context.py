@@ -886,6 +886,16 @@ def game_notes_many(payloads: list, player_ids: set) -> dict:
             out.sort(key=lambda item: -item["ppg"])
             return out[:OUT_SHOWN]
 
+        def lineup(code: str, side: dict, date: str) -> tuple:
+            """(who played, who sat): every teammate on the roster that day,
+            by id. Listed with no minutes counts as sat; a player not yet on
+            (or already gone from) the team is in neither list."""
+            played = [row[0] for row in side.get("p", []) if row[_I["min"]]]
+            played_set = set(played)
+            sat = [pid for pid, first, last in roster.get(code, [])
+                   if pid not in played_set and first <= date and (last is None or date <= last)]
+            return played, sat
+
         for game in games:
             sides = game.get("t") or {}
             for team, side in sides.items():
@@ -895,9 +905,12 @@ def game_notes_many(payloads: list, player_ids: set) -> dict:
                 other = next(((code, theirs) for code, theirs in sides.items() if code != team), (None, {}))
                 absent = missing(team, side, game["date"])
                 opponent_absent = missing(other[0], other[1], game["date"])
+                played, sat = lineup(team, side, game["date"])
                 for mine in selected:
                     notes[mine[0]][str(game["id"])] = {"usage": usage_rate(mine, side["p"]), "started": bool(mine[1]),
-                                                      "out": absent, "oppOut": opponent_absent}
+                                                      "out": absent, "oppOut": opponent_absent,
+                                                      "played": [pid for pid in played if pid != mine[0]],
+                                                      "sat": [pid for pid in sat if pid != mine[0]]}
     return notes
 
 

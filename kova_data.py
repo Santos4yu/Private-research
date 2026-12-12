@@ -615,6 +615,9 @@ def _game_rows(player_id, season, notes, raw_rows=None):
                     "oreb": values.get("player_offensive_rebounds"), "dreb": values.get("player_defensive_rebounds"),
                     "rest": rest, "usage": note.get("usage"), "started": note.get("started"),
                     "without": [item["name"] for item in note.get("out") or [] if item.get("name")],
+                    # Teammates (ESPN ids) who played / sat that game, for the
+                    # with / without filters; absent where it isn't known.
+                    "teamPlayed": note.get("played"), "teamSat": note.get("sat"),
                     "oppOut": [{"name": item.get("name"), "pos": POSITION.get(str(item.get("pos") or "").upper(), item.get("pos") or "")}
                                for item in note.get("oppOut") or []]})
     out.reverse()
@@ -714,7 +717,7 @@ _player_answers: dict = {}
 def player_answer(player_id):
     """His saved games (rebuilt in the background) with tonight's lines as
     of the last PrizePicks check, composed once per check."""
-    name = f"player-base-v3:{player_id}"
+    name = f"player-base-v4:{player_id}"
     at, base = stamped(name, KEEP["player"], lambda: build_player(player_id, with_lines=False))
     rows, lines_at = current_lines()
     key = (at, lines_at)
@@ -1108,8 +1111,8 @@ def refresh_heavy():
     jobs = [(LEAGUE, build_league), (TREND_BASE, lambda: build_trend_base(budget=180))]
     jobs += [(f"starters-confirmed-v1:{team}", lambda team=team: build_starters(team)) for team in TEAMS]
     ids = {str(row["playerId"]) for row in (_lines["rows"] or []) if row.get("playerId")}
-    ids |= {name.split(":", 1)[1] for name in list(_memory) if name.startswith("player-base-v3:")}
-    jobs += [(f"player-base-v3:{pid}", lambda pid=pid: build_player(pid, with_lines=False)) for pid in sorted(ids)[:250]]
+    ids |= {name.split(":", 1)[1] for name in list(_memory) if name.startswith("player-base-v4:")}
+    jobs += [(f"player-base-v4:{pid}", lambda pid=pid: build_player(pid, with_lines=False)) for pid in sorted(ids)[:250]]
     failed = 0
     for name, build in jobs:
         try:
